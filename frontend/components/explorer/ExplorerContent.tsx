@@ -1,81 +1,15 @@
 "use client";
 
-import { useState, useEffect } from "react";
 import { ProofCard } from "./ProofCard";
 import { SBTCard } from "./SBTCard";
-import { logger } from "@/lib/logger";
-
-interface ExplorerData {
-  verified: boolean;
-  wallet: string;
-  proof?: {
-    hash: string;
-    txHash: string | null;
-    provider: string;
-    verifiedAt: string | null;
-    onChain: {
-      proofHash: string;
-      timestamp: number;
-      provider: string;
-      submittedBy: string;
-    } | null;
-  };
-  sbt?: {
-    tokenId: number | null;
-    metadataCID: string | null;
-    onChain: {
-      tokenId: number;
-      owner: string;
-      metadataURI: string;
-    } | null;
-  };
-  user?: {
-    name: string;
-    email: string;
-    role: string;
-  };
-  message?: string;
-}
+import { useExplorer } from "@/hooks/api/useExplorer";
 
 interface ExplorerContentProps {
   wallet: string;
 }
 
 export function ExplorerContent({ wallet }: ExplorerContentProps) {
-  const [data, setData] = useState<ExplorerData | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    const fetchData = async () => {
-      setIsLoading(true);
-      setError(null);
-
-      try {
-        const response = await fetch(`/api/explorer/${wallet}`);
-        const result = await response.json();
-
-        if (!response.ok) {
-          throw new Error(result.error || "Failed to fetch explorer data");
-        }
-
-        setData(result);
-        logger.info("Explorer data loaded", {
-          wallet,
-          verified: result.verified,
-        });
-      } catch (err) {
-        logger.error("Error fetching explorer data", err);
-        setError((err as Error).message);
-      } finally {
-        setIsLoading(false);
-      }
-    };
-
-    if (wallet) {
-      fetchData();
-    }
-  }, [wallet]);
+  const { data, isLoading, error } = useExplorer(wallet);
 
   if (isLoading) {
     return (
@@ -97,7 +31,7 @@ export function ExplorerContent({ wallet }: ExplorerContentProps) {
           <div className="bg-white rounded-lg shadow p-8 text-center">
             <div className="text-red-500 text-xl mb-4">❌</div>
             <h2 className="text-2xl font-bold mb-2">Error</h2>
-            <p className="text-gray-600">{error}</p>
+            <p className="text-gray-600">{error instanceof Error ? error.message : 'Failed to fetch explorer data'}</p>
           </div>
         </div>
       </div>

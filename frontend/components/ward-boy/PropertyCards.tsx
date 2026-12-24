@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { MintUSDCButton } from "@/components/MintUSDCButton";
+import { logger } from "@/lib/logger";
 
 interface Property {
   id: number;
@@ -73,13 +74,13 @@ export function PropertyCards({
           .in("token_id", assignedProperties);
 
         if (error) {
-          console.error("Error fetching properties:", error);
+          logger.error("Error fetching properties", error);
           setProperties([]);
         } else {
           setProperties(data || []);
         }
       } catch (error) {
-        console.error("Error fetching properties:", error);
+        logger.error("Error fetching properties", error);
         setProperties([]);
       } finally {
         setIsLoading(false);
@@ -117,7 +118,7 @@ export function PropertyCards({
 
         setLastDeposits(deposits);
       } catch (error) {
-        console.error("Error fetching last deposits:", error);
+        logger.error("Error fetching last deposits", error);
       }
     };
 
@@ -134,10 +135,7 @@ export function PropertyCards({
           // This will be done via useReadContract hooks, but for now we'll use a simple approach
           // In a real implementation, you'd use multiple useReadContract hooks or a custom hook
         } catch (error) {
-          console.error(
-            `Error fetching pending amount for property ${propertyId}:`,
-            error
-          );
+          logger.error("Error fetching pending amount for property", error, { propertyId });
         }
       }
     };

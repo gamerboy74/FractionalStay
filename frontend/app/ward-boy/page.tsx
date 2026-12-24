@@ -1,8 +1,7 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState } from "react";
 import { useAccount } from "wagmi";
-import { supabase } from "@/lib/supabase";
 import {
   AlertCircle,
   Loader2,
@@ -16,89 +15,19 @@ import WardBoyDepositForm from "@/components/WardBoyDepositForm";
 import { WardBoyDashboard } from "@/components/ward-boy/WardBoyDashboard";
 import { DepositHistory } from "@/components/ward-boy/DepositHistory";
 import { PropertyCards } from "@/components/ward-boy/PropertyCards";
+import { useWardBoyProperties } from "@/hooks/api/useWardBoyProperties";
 
 type TabType = "overview" | "deposits" | "history" | "properties";
 
-interface PropertyDetails {
-  id: string;
-  token_id: number;
-  name: string;
-  city: string;
-  state: string;
-  address: string;
-  location: string;
-}
-
 export default function WardBoyPage() {
   const { address, isConnected } = useAccount();
-  const [assignedProperties, setAssignedProperties] = useState<number[]>([]);
-  const [propertyDetailsMap, setPropertyDetailsMap] = useState<
-    Record<number, PropertyDetails>
-  >({});
-  const [isChecking, setIsChecking] = useState(true);
   const [activeTab, setActiveTab] = useState<TabType>("overview");
 
-  useEffect(() => {
-    if (!address || !isConnected) {
-      setIsChecking(false);
-      return;
-    }
+  // Use React Query hook for ward boy properties
+  const { data, isLoading: isChecking } = useWardBoyProperties(address, isConnected || false);
 
-    // Fast lookup from Supabase database
-    const checkAssignedProperties = async () => {
-      setIsChecking(true);
-
-      try {
-        if (!supabase) {
-          setAssignedProperties([]);
-          setIsChecking(false);
-          return;
-        }
-
-        // Query ward_boy_mappings table for this address
-        const { data, error } = await supabase
-          .from("ward_boy_mappings")
-          .select("property_id")
-          .eq("ward_boy_address", address.toLowerCase())
-          .eq("is_active", true);
-
-        if (error) {
-          console.error("Error fetching ward boy properties:", error);
-          setAssignedProperties([]);
-        } else {
-          const propertyIds =
-            (data as { property_id: number }[] | null)?.map(
-              (row) => row.property_id
-            ) || [];
-          setAssignedProperties(propertyIds);
-
-          // Fetch property details for all assigned properties
-          if (propertyIds.length > 0) {
-            const { data: propertiesData, error: propertiesError } =
-              await supabase
-                .from("properties")
-                .select("id, token_id, name, city, state, address, location")
-                .in("token_id", propertyIds);
-
-            if (!propertiesError && propertiesData) {
-              const detailsMap: Record<number, PropertyDetails> = {};
-              (propertiesData as PropertyDetails[]).forEach((prop) => {
-                detailsMap[prop.token_id] = prop;
-              });
-              setPropertyDetailsMap(detailsMap);
-            }
-          }
-        }
-      } catch (error) {
-        console.error("Error checking ward boy properties:", error);
-        setAssignedProperties([]);
-      }
-
-      setIsChecking(false);
-    };
-
-    checkAssignedProperties();
-  }, [address, isConnected]);
+  const assignedProperties = data?.propertyIds || [];
+  const propertyDetailsMap = data?.propertyDetailsMap || {};
 
   const tabs = [
     { id: "overview" as TabType, label: "Overview", icon: LayoutDashboard },

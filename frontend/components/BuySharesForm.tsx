@@ -1,7 +1,9 @@
 'use client'
 
 import { useAccount, useReadContract, useWriteContract, useWaitForTransactionReceipt } from 'wagmi'
+import { useQueryClient } from '@tanstack/react-query'
 import { CONTRACTS, PROPERTY_SHARE_1155_ABI, USDC_ABI } from '@/lib/contracts'
+import { queryKeys } from '@/lib/queryClient'
 import { parseUnits, formatUnits } from 'viem'
 import { useState } from 'react'
 import { logger } from '@/lib/logger'
@@ -14,6 +16,7 @@ interface BuySharesFormProps {
 
 export function BuySharesForm({ tokenId, pricePerShare, availableShares }: BuySharesFormProps) {
   const { address } = useAccount()
+  const queryClient = useQueryClient()
   const [amount, setAmount] = useState('10')
   const [actionType, setActionType] = useState<'approve' | 'buy' | null>(null)
   const { writeContract, data: hash, isPending } = useWriteContract()
@@ -178,11 +181,17 @@ export function BuySharesForm({ tokenId, pricePerShare, availableShares }: BuySh
       }
     }
     logTransaction()
-    // Instead of reloading, refetch data (parent should refetch portfolio/property)
+    // Invalidate queries to automatically refetch updated data
+    if (address) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.portfolio(address) })
+      queryClient.invalidateQueries({ queryKey: queryKeys.portfolioStats(address, tokenId) })
+    }
+    queryClient.invalidateQueries({ queryKey: queryKeys.property(tokenId) })
+    queryClient.invalidateQueries({ queryKey: queryKeys.listings() })
+    // Reset form after a delay
     setTimeout(() => {
       setActionType(null)
       setAmount('10')
-      // Optionally trigger a callback or event to parent to refetch data
     }, 3000)
   }
 

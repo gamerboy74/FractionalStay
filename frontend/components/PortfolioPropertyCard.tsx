@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo, useCallback } from "react";
 import {
   useAccount,
   useReadContract,
@@ -15,8 +15,12 @@ import {
 } from "@/lib/contracts";
 import { Loader2, TrendingUp, DollarSign } from "lucide-react";
 import Link from "next/link";
-import { getImageUrl } from "@/lib/image-utils";
+import { getImageUrl } from "@/lib/image-utils-optimized";
+import { getPropertyTitleImage } from "@/lib/property-images";
 import { CreateListingForm } from "@/components/CreateListingForm";
+import { logger } from "@/lib/logger";
+import { useQueryClient } from "@tanstack/react-query";
+import { queryKeys } from "@/lib/queryClient";
 
 interface PropertyCardProps {
   item: {
@@ -33,10 +37,12 @@ interface PropertyCardProps {
   };
 }
 
-export function PortfolioPropertyCard({ item }: PropertyCardProps) {
+function PortfolioPropertyCardComponent({ item }: PropertyCardProps) {
   const { address } = useAccount();
+  const queryClient = useQueryClient();
   const [isClaimingThis, setIsClaimingThis] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [hasSynced, setHasSynced] = useState(false);
 
   // Read user's balance of this property shares from blockchain
   const { data: userBalance, refetch: refetchBalance } = useReadContract({
@@ -46,29 +52,10 @@ export function PortfolioPropertyCard({ item }: PropertyCardProps) {
     args: address ? [address, BigInt(item.token_id)] : undefined,
   });
 
-  // Auto-sync on mount if there's a mismatch
-  useEffect(() => {
-    const checkAndSync = async () => {
-      if (!userBalance || !address) return;
-
-      const blockchainShares = Number(userBalance);
-      const dbShares = item.shares;
-
-      // If mismatch detected, sync the database
-      if (blockchainShares !== dbShares) {
-        console.warn(
-          `Share mismatch detected for token ${item.token_id}: DB=${dbShares}, Blockchain=${blockchainShares}`
-        );
-        await syncPortfolio();
-      }
-    };
-
-    checkAndSync();
-  }, [userBalance, address, item.shares, item.token_id]);
-
-  // Function to sync portfolio with blockchain
-  const syncPortfolio = async () => {
-    if (!address || !userBalance) return;
+  // Function to sync portfolio with blockchain - memoized with useCallback
+  // Stable function reference for onClick handler
+  const syncPortfolio = useCallback(async () => {
+    if (!address || !userBalance || isSyncing || hasSynced) return;
 
     setIsSyncing(true);
     try {
@@ -83,16 +70,60 @@ export function PortfolioPropertyCard({ item }: PropertyCardProps) {
       });
 
       if (response.ok) {
-        console.log("Portfolio synced successfully");
-        // Reload the page to show updated data
-        window.location.reload();
+        logger.info("Portfolio synced successfully");
+        // Invalidate queries to refresh data instead of reloading page
+        queryClient.invalidateQueries({ queryKey: queryKeys.portfolio(address) });
+        // Invalidate portfolio stats for this specific property
+        queryClient.invalidateQueries({ queryKey: queryKeys.portfolioStats(address, item.token_id) });
+        setHasSynced(true);
       }
     } catch (error) {
-      console.error("Failed to sync portfolio:", error);
+      logger.error("Failed to sync portfolio", error);
     } finally {
       setIsSyncing(false);
     }
-  };
+  }, [address, userBalance, item.token_id, queryClient]); // Stable dependencies
+
+  // Auto-sync on mount if there's a mismatch (only once per component instance)
+  // Use useRef to track if we've already checked to prevent multiple runs
+  const hasCheckedRef = React.useRef(false);
+  
+  useEffect(() => {
+    // Only check once per component mount
+    if (hasCheckedRef.current) return;
+    if (hasSynced || isSyncing || !userBalance || !address) {
+      hasCheckedRef.current = true;
+      return;
+    }
+
+    const blockchainShares = Number(userBalance);
+    const dbShares = item.shares;
+
+    // Only sync if there's a significant mismatch (more than 1 share difference)
+    const difference = Math.abs(blockchainShares - dbShares);
+    if (difference > 1 && blockchainShares > 0) {
+      logger.warn("Share mismatch detected", {
+        tokenId: item.token_id,
+        dbShares,
+        blockchainShares,
+        difference,
+      });
+      
+      hasCheckedRef.current = true;
+      setHasSynced(true);
+      
+      // Sync with a small delay to avoid race conditions
+      const timeoutId = setTimeout(() => {
+        // Call syncPortfolio directly - it's stable due to useCallback
+        syncPortfolio();
+      }, 500);
+
+      return () => clearTimeout(timeoutId);
+    } else {
+      hasCheckedRef.current = true;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []); // Empty deps - only run once on mount, syncPortfolio is stable
 
   // Read claimable amount for this specific property
   const { data: claimableAmount, refetch: refetchClaimable } = useReadContract({
@@ -148,7 +179,7 @@ export function PortfolioPropertyCard({ item }: PropertyCardProps) {
     }
   }, [isTxSuccess, refetchClaimable]);
 
-  const handleClaim = async () => {
+  const handleClaim = useCallback(async () => {
     if (!address || !claimableAmount || claimableAmount === BigInt(0)) return;
 
     try {
@@ -160,36 +191,80 @@ export function PortfolioPropertyCard({ item }: PropertyCardProps) {
         args: [BigInt(item.token_id)],
       });
     } catch (error) {
-      console.error("Claim error:", error);
+      logger.error("Claim error", error);
       setIsClaimingThis(false);
     }
-  };
+  }, [address, claimableAmount, item.token_id, writeContract]);
 
-  const claimableUSDC = claimableAmount
-    ? parseFloat(formatUnits(claimableAmount, 6))
-    : 0;
-  const pendingUSDC = pendingDistribution
-    ? parseFloat(formatUnits(pendingDistribution, 6))
-    : 0;
-  const totalDepositedUSDC = totalDeposited
-    ? parseFloat(formatUnits(totalDeposited, 6))
-    : 0;
-  const totalSupplyShares = totalSupply ? Number(totalSupply) : 0;
-  const totalClaimedUSDC = totalClaimed
-    ? parseFloat(formatUnits(totalClaimed, 6))
-    : 0;
+  // Memoize all calculated values
+  const claimableUSDC = useMemo(
+    () => (claimableAmount ? parseFloat(formatUnits(claimableAmount, 6)) : 0),
+    [claimableAmount]
+  );
+
+  const pendingUSDC = useMemo(
+    () =>
+      pendingDistribution ? parseFloat(formatUnits(pendingDistribution, 6)) : 0,
+    [pendingDistribution]
+  );
+
+  const totalDepositedUSDC = useMemo(
+    () => (totalDeposited ? parseFloat(formatUnits(totalDeposited, 6)) : 0),
+    [totalDeposited]
+  );
+
+  const totalSupplyShares = useMemo(
+    () => (totalSupply ? Number(totalSupply) : 0),
+    [totalSupply]
+  );
+
+  const totalClaimedUSDC = useMemo(
+    () => (totalClaimed ? parseFloat(formatUnits(totalClaimed, 6)) : 0),
+    [totalClaimed]
+  );
 
   // Use blockchain balance as source of truth, fallback to database
-  const blockchainShares = userBalance ? Number(userBalance) : null;
-  const actualShares = blockchainShares ?? item.shares;
-  const hasMismatch =
-    blockchainShares !== null && blockchainShares !== item.shares;
+  const blockchainShares = useMemo(
+    () => (userBalance ? Number(userBalance) : null),
+    [userBalance]
+  );
+
+  const actualShares = useMemo(
+    () => blockchainShares ?? item.shares,
+    [blockchainShares, item.shares]
+  );
+
+  const hasMismatch = useMemo(
+    () => blockchainShares !== null && blockchainShares !== item.shares,
+    [blockchainShares, item.shares]
+  );
 
   // Calculate user's share percentage and portion
-  const userShares = actualShares;
-  const sharePercentage =
-    totalSupplyShares > 0 ? (userShares / totalSupplyShares) * 100 : 0;
-  const userPortion = totalDepositedUSDC * (sharePercentage / 100);
+  const userShares = useMemo(() => actualShares, [actualShares]);
+
+  const sharePercentage = useMemo(
+    () => (totalSupplyShares > 0 ? (userShares / totalSupplyShares) * 100 : 0),
+    [totalSupplyShares, userShares]
+  );
+
+  const userPortion = useMemo(
+    () => totalDepositedUSDC * (sharePercentage / 100),
+    [totalDepositedUSDC, sharePercentage]
+  );
+
+  // Memoize image URL - use titleImage from metadata if available
+  const propertyImageUrl = useMemo(() => {
+    // Try to get title image from metadata first
+    if (item.property && 'metadata' in item.property) {
+      const titleImage = getPropertyTitleImage(item.property as any);
+      if (titleImage) return titleImage;
+    }
+    // Fallback to first image in array
+    if (item.property?.images?.[0]) {
+      return getImageUrl(item.property.images[0]);
+    }
+    return null;
+  }, [item.property?.images]);
 
   return (
     <div className="group relative border border-gray-200 dark:border-gray-700 rounded-2xl overflow-hidden hover:shadow-2xl transition-all duration-300 bg-white dark:bg-gray-800 hover:-translate-y-1">
@@ -206,19 +281,19 @@ export function PortfolioPropertyCard({ item }: PropertyCardProps) {
       {/* Property Image */}
       <Link href={`/property/${item.token_id}`}>
         <div className="h-56 bg-gradient-to-br from-gray-100 to-gray-200 dark:from-gray-700 dark:to-gray-800 relative cursor-pointer overflow-hidden">
-          {item.property?.images?.[0] &&
-          getImageUrl(item.property.images[0]) ? (
+          {propertyImageUrl ? (
             <img
-              src={getImageUrl(item.property.images[0])}
+              src={propertyImageUrl}
               alt={item.property?.name || "Property"}
               className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-500"
+              loading="lazy"
+              decoding="async"
               onError={(e) => {
                 e.currentTarget.style.display = "none";
               }}
             />
           ) : null}
-          {(!item.property?.images?.[0] ||
-            !getImageUrl(item.property.images[0])) && (
+          {!propertyImageUrl && (
             <div className="w-full h-full flex items-center justify-center text-gray-400">
               <svg
                 className="w-16 h-16"
@@ -715,6 +790,18 @@ export function PortfolioPropertyCard({ item }: PropertyCardProps) {
               tokenId={item.token_id}
               propertyName={item.property?.name || `Property #${item.token_id}`}
               userBalance={userBalance}
+              onSuccess={() => {
+                // Refresh portfolio data after listing is created
+                if (address) {
+                  queryClient.invalidateQueries({ queryKey: queryKeys.portfolio(address) });
+                  // Invalidate portfolio stats for this specific property to update property detail page
+                  queryClient.invalidateQueries({ queryKey: queryKeys.portfolioStats(address, item.token_id) });
+                }
+                // Invalidate listings to show new listing in My Listings section
+                queryClient.invalidateQueries({ queryKey: queryKeys.listings() });
+                // Also refresh balance
+                refetchBalance();
+              }}
             />
           </div>
         )}
@@ -722,3 +809,22 @@ export function PortfolioPropertyCard({ item }: PropertyCardProps) {
     </div>
   );
 }
+
+// Memoized component - only re-renders if item props change
+export const PortfolioPropertyCard = React.memo(
+  PortfolioPropertyCardComponent,
+  (prevProps, nextProps) => {
+    // Custom comparison for better memoization
+    return (
+      prevProps.item.token_id === nextProps.item.token_id &&
+      prevProps.item.shares === nextProps.item.shares &&
+      prevProps.item.total_invested === nextProps.item.total_invested &&
+      prevProps.item.current_value === nextProps.item.current_value &&
+      prevProps.item.property?.name === nextProps.item.property?.name &&
+      prevProps.item.property?.location === nextProps.item.property?.location &&
+      JSON.stringify(prevProps.item.property?.images) ===
+        JSON.stringify(nextProps.item.property?.images)
+    );
+  }
+);
+PortfolioPropertyCard.displayName = "PortfolioPropertyCard";

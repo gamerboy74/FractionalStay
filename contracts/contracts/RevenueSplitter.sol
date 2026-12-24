@@ -5,6 +5,7 @@ import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/access/Ownable.sol";
 import "./PropertyShare1155.sol";
+import "./errors/CustomErrors.sol";
 
 /**
  * @title RevenueSplitter
@@ -73,8 +74,8 @@ contract RevenueSplitter is Ownable {
         uint256 _platformFeeBps,
         address _feeRecipient
     ) Ownable(initialOwner) {
-        require(_platformFeeBps <= 1000, "Fee cannot exceed 10%");
-        require(_feeRecipient != address(0), "Invalid fee recipient");
+        if (_platformFeeBps > 1000) revert FeeExceedsLimit();
+        if (_feeRecipient == address(0)) revert InvalidAddress();
         usdc = IERC20(_usdc);
         propertyToken = PropertyShare1155(_propertyToken);
         platformFeeBps = _platformFeeBps;
@@ -88,8 +89,8 @@ contract RevenueSplitter is Ownable {
      * @param manager Address of the ward boy
      */
     function assignPropertyManager(uint256 tokenId, address manager) external onlyOwner {
-        require(manager != address(0), "Invalid manager address");
-        require(propertyToken.totalSupply(tokenId) > 0, "Property does not exist");
+        if (manager == address(0)) revert InvalidManagerAddress();
+        if (propertyToken.totalSupply(tokenId) == 0) revert PropertyDoesNotExist();
         
         propertyManagers[tokenId] = manager;
         emit PropertyManagerAssigned(tokenId, manager);
@@ -102,7 +103,7 @@ contract RevenueSplitter is Ownable {
      */
     function removePropertyManager(uint256 tokenId) external onlyOwner {
         address manager = propertyManagers[tokenId];
-        require(manager != address(0), "No manager assigned");
+        if (manager == address(0)) revert InvalidManagerAddress();
         
         propertyManagers[tokenId] = address(0);
         emit PropertyManagerRemoved(tokenId, manager);
@@ -122,10 +123,10 @@ contract RevenueSplitter is Ownable {
         uint256 grossRent,
         uint256 miscellaneousFee
     ) external {
-        require(propertyManagers[tokenId] == msg.sender, "Only assigned manager can deposit");
-        require(netAmount > 0, "Net amount must be greater than 0");
-        require(grossRent >= netAmount + miscellaneousFee, "Invalid amounts");
-        require(propertyToken.totalSupply(tokenId) > 0, "Property does not exist");
+        if (propertyManagers[tokenId] != msg.sender) revert InvalidManagerAddress();
+        if (netAmount == 0) revert NetAmountMustBeGreaterThanZero();
+        if (grossRent < netAmount + miscellaneousFee) revert InvalidAmounts();
+        if (propertyToken.totalSupply(tokenId) == 0) revert PropertyDoesNotExist();
 
         // Transfer net amount from ward boy to contract
         usdc.safeTransferFrom(msg.sender, address(this), netAmount);
@@ -143,8 +144,8 @@ contract RevenueSplitter is Ownable {
      */
     function callOutPay(uint256 tokenId) external onlyOwner {
         uint256 pendingAmount = pendingDistribution[tokenId];
-        require(pendingAmount > 0, "No pending distribution");
-        require(propertyToken.totalSupply(tokenId) > 0, "Property does not exist");
+        if (pendingAmount == 0) revert NoPendingDistribution();
+        if (propertyToken.totalSupply(tokenId) == 0) revert PropertyDoesNotExist();
 
         // Calculate platform fee (3% or configured percentage)
         uint256 platformFee = (pendingAmount * platformFeeBps) / 10000;
@@ -203,10 +204,11 @@ contract RevenueSplitter is Ownable {
      */
     function claim(uint256 tokenId) external {
         uint256 balance = propertyToken.balanceOf(msg.sender, tokenId);
-        require(balance > 0, "No shares held");
+        if (balance == 0) revert NoSharesHeld();
 
+        // Cache totalSupply to avoid double read
         uint256 totalSupply = propertyToken.totalSupply(tokenId);
-        require(totalSupply > 0, "No shares minted");
+        if (totalSupply == 0) revert NoSharesMinted();
 
         // Calculate user's share of total deposited
         uint256 userShare = (totalDeposited[tokenId] * balance) / totalSupply;
@@ -214,7 +216,7 @@ contract RevenueSplitter is Ownable {
         // Subtract what they've already claimed
         uint256 claimable = userShare - totalClaimed[tokenId][msg.sender];
         
-        require(claimable > 0, "No rewards to claim");
+        if (claimable == 0) revert NoRewardsToClaim();
 
         // Update claimed amount
         totalClaimed[tokenId][msg.sender] = userShare;
@@ -233,11 +235,12 @@ contract RevenueSplitter is Ownable {
      */
     function getClaimableAmount(uint256 tokenId, address holder) external view returns (uint256) {
         uint256 balance = propertyToken.balanceOf(holder, tokenId);
-        if (balance == 0 || propertyToken.totalSupply(tokenId) == 0) {
+        // Cache totalSupply to avoid double read (gas optimization)
+        uint256 totalSupply = propertyToken.totalSupply(tokenId);
+        if (balance == 0 || totalSupply == 0) {
             return 0;
         }
 
-        uint256 totalSupply = propertyToken.totalSupply(tokenId);
         uint256 userShare = (totalDeposited[tokenId] * balance) / totalSupply;
         uint256 alreadyClaimed = totalClaimed[tokenId][holder];
 
@@ -271,7 +274,7 @@ contract RevenueSplitter is Ownable {
      * @param newFeeBps New fee in basis points
      */
     function setPlatformFee(uint256 newFeeBps) external onlyOwner {
-        require(newFeeBps <= 1000, "Fee cannot exceed 10%");
+        if (newFeeBps > 1000) revert FeeExceedsLimit();
         platformFeeBps = newFeeBps;
         emit PlatformFeeUpdated(newFeeBps);
     }
@@ -281,7 +284,7 @@ contract RevenueSplitter is Ownable {
      * @param newRecipient New fee recipient address
      */
     function setFeeRecipient(address newRecipient) external onlyOwner {
-        require(newRecipient != address(0), "Invalid address");
+        if (newRecipient == address(0)) revert InvalidAddress();
         feeRecipient = newRecipient;
         emit FeeRecipientUpdated(newRecipient);
     }

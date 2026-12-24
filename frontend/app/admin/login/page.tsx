@@ -5,19 +5,48 @@ import { useRouter } from 'next/navigation'
 import { useAccount } from 'wagmi'
 import { ConnectButton } from '@rainbow-me/rainbowkit'
 import { useUserRole } from '@/hooks/useUserRole'
+import { useWalletAuth } from '@/hooks/useWalletAuth'
+import { isAuthenticated } from '@/lib/client-auth'
+import { logger } from '@/lib/logger'
 
 export default function AdminLoginPage() {
   const { address, isConnected } = useAccount()
   const router = useRouter()
   const { isAdmin, isLoading } = useUserRole()
+  const { authenticate, isAuthenticated: walletIsAuthenticated } = useWalletAuth()
   const [error, setError] = useState('')
+  const [isAuthenticating, setIsAuthenticating] = useState(false)
 
-  // Redirect if already admin
+  // Trigger authentication when wallet connects
   useEffect(() => {
-    if (isConnected && isAdmin && !isLoading) {
+    if (isConnected && address) {
+      const authComplete = isAuthenticated(address)
+      
+      if (!authComplete) {
+        logger.info('Wallet connected but not authenticated, requesting signature', { address })
+        setIsAuthenticating(true)
+        
+        // Trigger authentication
+        authenticate().then(() => {
+          setIsAuthenticating(false)
+          logger.info('Authentication completed', { address })
+        }).catch((err) => {
+          setIsAuthenticating(false)
+          logger.error('Authentication failed', err, { address })
+        })
+      } else {
+        logger.debug('Wallet already authenticated', { address })
+      }
+    }
+  }, [isConnected, address, authenticate])
+
+  // Redirect if already admin and authenticated
+  useEffect(() => {
+    if (isConnected && isAdmin && !isLoading && isAuthenticated(address)) {
+      logger.info('Admin authenticated, redirecting to dashboard', { address })
       router.push('/admin/dashboard')
     }
-  }, [isConnected, isAdmin, isLoading, router])
+  }, [isConnected, isAdmin, isLoading, address, router])
 
   // Show error if connected but not admin
   useEffect(() => {
@@ -105,13 +134,30 @@ export default function AdminLoginPage() {
                               {account.displayName}
                             </span>
                           </div>
-                          {isLoading && (
+                          {(isLoading || isAuthenticating) && (
                             <div className="flex items-center justify-center gap-2 text-gray-300">
                               <svg className="animate-spin h-5 w-5" fill="none" viewBox="0 0 24 24">
                                 <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
                                 <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
                               </svg>
-                              <span>Verifying admin access...</span>
+                              <span>{isAuthenticating ? 'Please sign the message in your wallet...' : 'Verifying admin access...'}</span>
+                            </div>
+                          )}
+                          {!isLoading && !isAuthenticating && !isAuthenticated(address) && (
+                            <div className="mt-4">
+                              <button
+                                onClick={() => {
+                                  setIsAuthenticating(true)
+                                  authenticate().then(() => {
+                                    setIsAuthenticating(false)
+                                  }).catch(() => {
+                                    setIsAuthenticating(false)
+                                  })
+                                }}
+                                className="w-full px-4 py-2 bg-primary-500/80 hover:bg-primary-500 text-white font-medium rounded-lg transition-colors"
+                              >
+                                Sign Message to Authenticate
+                              </button>
                             </div>
                           )}
                         </div>

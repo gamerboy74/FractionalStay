@@ -2,41 +2,101 @@
 
 import { PropertyCardV2, PropertyCardSkeleton } from '@/components/PropertyCard.v2'
 import { MainLayout } from '@/components/layouts/MainLayout'
-import { useState, useEffect } from 'react'
-import { getIPFSUrl } from '@/lib/ipfs'
+import { useState, useMemo, useEffect } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
+import { getPropertyTitleImage } from '@/lib/property-images'
+import { preloadPropertyImages } from '@/lib/image-preloader'
+import { useProperties, PropertiesResponse } from '@/hooks/api/useProperties'
+import { logger } from '@/lib/logger'
 
 export default function PropertiesPage() {
-  const [properties, setProperties] = useState<any[]>([])
-  const [loading, setLoading] = useState(true)
+  const queryClient = useQueryClient()
   const [filter, setFilter] = useState<'all' | 'available' | 'funded'>('all')
   const [sortBy, setSortBy] = useState<'newest' | 'price-low' | 'price-high' | 'apy'>('newest')
   const [propertyTypeFilter, setPropertyTypeFilter] = useState<string>('all')
 
-  useEffect(() => {
-    const fetchProperties = async () => {
-      setLoading(true)
-      try {
-        // Fetch only ACTIVE properties from the database
-        const response = await fetch('/api/properties/list?status=ACTIVE')
-        
-        if (!response.ok) {
-          console.error('Error fetching properties:', response.statusText)
-          return
-        }
-        
-        const data = await response.json()
-        console.log('Fetched properties:', data)
-        
-        setProperties(data.properties || [])
-      } catch (error) {
-        console.error('Error fetching properties:', error)
-      } finally {
-        setLoading(false)
-      }
-    }
+  // Use React Query hook for properties with infinite scrolling
+  const {
+    data,
+    isLoading: loading,
+    isFetchingNextPage,
+    hasNextPage,
+    fetchNextPage,
+  } = useProperties({
+    status: 'ACTIVE',
+  })
 
-    fetchProperties()
-  }, [])
+  // Flatten all pages into a single array of properties
+  const properties = useMemo(() => {
+    if (!data?.pages) return [];
+    return data.pages.flatMap((page) => (page as PropertiesResponse).properties || []);
+  }, [data?.pages])
+
+  // Preload images for visible properties and next page
+  useEffect(() => {
+    if (properties.length > 0) {
+      // Preload images for current page + next page (if available)
+      const propertiesToPreload = hasNextPage
+        ? properties.slice(0, properties.length + 18) // Current + next page
+        : properties;
+
+      preloadPropertyImages(propertiesToPreload, {
+        timeout: 5000,
+        onProgress: (loaded, total) => {
+          if (loaded === total) {
+            logger.debug('All property images preloaded', { loaded, total });
+          }
+        },
+      }).catch((error) => {
+        logger.debug('Image preload error', { error });
+      });
+    }
+  }, [properties, hasNextPage])
+
+  // Prefetch next page when user scrolls to 80% of current content
+  useEffect(() => {
+    if (!hasNextPage || isFetchingNextPage) return;
+
+    const handleScroll = () => {
+      const scrollHeight = document.documentElement.scrollHeight;
+      const scrollTop = document.documentElement.scrollTop;
+      const clientHeight = document.documentElement.clientHeight;
+      const scrollPercentage = (scrollTop + clientHeight) / scrollHeight;
+
+      // Prefetch when user scrolls to 80% of the page
+      if (scrollPercentage >= 0.8) {
+        const currentPage = data?.pages.length || 0;
+        const limit = 18;
+        const offset = currentPage * limit;
+
+        const params = new URLSearchParams();
+        params.set('status', 'ACTIVE');
+        params.set('limit', limit.toString());
+        params.set('offset', offset.toString());
+
+        queryClient.prefetchQuery({
+          queryKey: ['properties', { status: 'ACTIVE' }],
+          queryFn: async () => {
+            const response = await fetch(`/api/properties/list?${params.toString()}`, {
+              cache: 'no-store',
+              headers: {
+                'Cache-Control': 'no-cache',
+              },
+            });
+
+            if (!response.ok) {
+              throw new Error('Failed to prefetch properties');
+            }
+
+            return response.json();
+          },
+        });
+      }
+    };
+
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    return () => window.removeEventListener('scroll', handleScroll);
+  }, [hasNextPage, isFetchingNextPage, data?.pages.length, queryClient])
 
   // Get unique property types
   const propertyTypes = Array.from(new Set(properties.map(p => p.property_type || 'Villa'))).filter(Boolean)
@@ -236,18 +296,13 @@ export default function PropertiesPage() {
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
               {filteredProperties.map((property) => {
-                // Convert IPFS URL to gateway URL for first image
-                let imageUrl = ''
-                if (property.images && property.images.length > 0) {
-                  const firstImage = property.images[0]
-                  if (firstImage.startsWith('ipfs://')) {
-                    imageUrl = getIPFSUrl(firstImage.replace('ipfs://', ''))
-                  } else if (firstImage.startsWith('http')) {
-                    imageUrl = firstImage
-                  } else {
-                    imageUrl = getIPFSUrl(firstImage)
-                  }
-                }
+                // Use helper to get title image (checks metadata.titleImage first, then falls back to images[0])
+                const imageUrl = getPropertyTitleImage(property as any) || ''
+                
+                const sharesSold = property.shares_sold || property.minted_shares || 0
+                const investorCount = property.investor_count || 0
+                const sharesAvailable = Number(property.total_shares) - sharesSold
+                const occupancyStatus = sharesAvailable > 0 ? 'Available' : 'Fully Funded'
                 
                 return (
                   <PropertyCardV2 
@@ -260,11 +315,11 @@ export default function PropertiesPage() {
                       imageUrl: imageUrl,
                       pricePerShare: Number(property.price_per_share),
                       totalShares: Number(property.total_shares),
-                      sharesSold: Number(property.minted_shares) || 0,
-                      expectedAPY: 8.5,
+                      sharesSold: sharesSold,
+                      expectedAPY: 8.5, // Default APY - can be made configurable later
                       propertyType: property.property_type || 'Villa',
-                      investorCount: 0,
-                      occupancyStatus: 'Available'
+                      investorCount: investorCount,
+                      occupancyStatus: occupancyStatus
                     }}
                     variant="grid"
                     showInvestButton={true}
@@ -335,6 +390,29 @@ export default function PropertiesPage() {
                   </div>
                 </div>
               </div>
+            </div>
+          )}
+
+          {/* Load More Button */}
+          {hasNextPage && (
+            <div className="mt-8 text-center">
+              <button
+                onClick={() => fetchNextPage()}
+                disabled={isFetchingNextPage}
+                className="px-8 py-3 bg-gradient-to-r from-primary-600 to-primary-700 text-white rounded-xl font-semibold shadow-lg hover:shadow-xl transform hover:scale-105 transition-all duration-300 disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none flex items-center gap-2 mx-auto"
+              >
+                {isFetchingNextPage ? (
+                  <>
+                    <div className="animate-spin rounded-full h-5 w-5 border-2 border-white border-t-transparent"></div>
+                    <span>Loading more properties...</span>
+                  </>
+                ) : (
+                  <>
+                    <span>Load More Properties</span>
+                    <span className="text-xl">↓</span>
+                  </>
+                )}
+              </button>
             </div>
           )}
         </div>

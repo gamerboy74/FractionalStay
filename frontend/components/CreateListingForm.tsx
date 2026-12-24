@@ -18,6 +18,9 @@ import {
   extractListingIdFromReceipt,
   extractListingIdWithRetry,
 } from "@/lib/contract-events";
+import { getContract } from "viem";
+import { useQueryClient } from "@tanstack/react-query";
+import { queryKeys } from "@/lib/queryClient";
 import {
   X,
   Store,
@@ -47,6 +50,7 @@ export function CreateListingForm({
 }: CreateListingFormProps) {
   const { address } = useAccount();
   const publicClient = usePublicClient();
+  const queryClient = useQueryClient();
   const [amount, setAmount] = useState("");
   const [pricePerShare, setPricePerShare] = useState("");
   const [showForm, setShowForm] = useState(false);
@@ -101,26 +105,53 @@ export function CreateListingForm({
       const extractAndSync = async () => {
         try {
           logger.info(
-            "✅ Transaction confirmed, extracting listingId and syncing to database",
+            "✅ Transaction confirmed, getting listingId from contract",
             { txHash: hash }
           );
 
-          // Method 1: Try extracting from current receipt first (fast)
-          let listingId = extractListingIdFromReceipt(receipt as any);
+          // Wait a bit for the transaction to be fully processed
+          await new Promise((resolve) => setTimeout(resolve, 2000));
 
-          // Method 2: If failed, retry with fresh receipt fetch
-          if (!listingId && hash) {
-            logger.warn(
-              "⚠️ Initial extraction failed, trying with retry mechanism"
-            );
-            listingId = await extractListingIdWithRetry(hash, publicClient, 3);
+          // Method 1: Get latest listingId from contract (most reliable - like property creation)
+          const marketplaceContract = getContract({
+            address: CONTRACTS.Marketplace,
+            abi: MARKETPLACE_ABI,
+            client: publicClient,
+          });
+
+          let listingId: bigint | null = null;
+          
+          try {
+            // Get listingCount from contract - the latest listingId will be the current count
+            const listingCount = await marketplaceContract.read.listingCount() as bigint;
+            if (listingCount && listingCount > 0n) {
+              listingId = listingCount; // Latest listingId is the current count
+              logger.info("✅ Got listingId from contract listingCount", {
+                listingId: Number(listingId),
+                listingCount: Number(listingCount),
+              });
+            }
+          } catch (error) {
+            logger.warn("⚠️ Could not read listingCount from contract", { 
+              error: error instanceof Error ? error.message : String(error) 
+            });
+          }
+
+          // Method 2: If listingCount failed, try extracting from receipt
+          if (!listingId) {
+            logger.debug("Trying event extraction as fallback");
+            listingId = extractListingIdFromReceipt(receipt as any);
+            if (!listingId && hash) {
+              listingId = await extractListingIdWithRetry(hash, publicClient, 2);
+            }
           }
 
           if (!listingId) {
-            logger.warn(
-              "⚠️ Could not extract listingId from transaction receipt"
+            logger.error(
+              "❌ Could not get listingId from contract or transaction receipt"
             );
-            // Still close form
+            // Still try to sync - maybe we can get it from blockchain later
+            alert("Listing created on blockchain but could not get listing ID. Please refresh the page or contact support.");
             setTimeout(() => {
               setShowForm(false);
               setAmount("");
@@ -136,15 +167,15 @@ export function CreateListingForm({
             listingId: listingIdNum,
           });
 
-          // Sync to database directly from blockchain (indexer may not be running)
+          // Sync to database - try sync-from-blockchain first, then fallback to create endpoint
           setSyncingToDatabase(true);
           try {
             logger.info("🔄 Syncing listing from blockchain to database", {
               listingId: listingIdNum,
             });
 
-            // Read listing data from blockchain and sync to database
-            const response = await fetch(
+            // Method 1: Try syncing from blockchain (reads fresh data from contract)
+            let response = await fetch(
               "/api/marketplace/sync-from-blockchain",
               {
                 method: "POST",
@@ -155,12 +186,48 @@ export function CreateListingForm({
               }
             );
 
+            // Method 2: If sync-from-blockchain fails, use create endpoint with known data
+            if (!response.ok) {
+              logger.warn("⚠️ Sync from blockchain failed, trying create endpoint", {
+                status: response.status,
+                listingId: listingIdNum,
+              });
+
+              const priceInUsdc = BigInt(Math.floor(parseFloat(pricePerShare) * 1e6));
+              const totalPrice = priceInUsdc * BigInt(amount);
+
+              response = await fetch("/api/marketplace/create", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  listingId: listingIdNum.toString(),
+                  sellerWallet: address,
+                  tokenId: tokenId,
+                  propertyName: propertyName,
+                  sharesAmount: Number(amount),
+                  pricePerShare: parseFloat(pricePerShare),
+                  totalPrice: Number(totalPrice) / 1e6,
+                }),
+              });
+            }
+
             if (response.ok) {
               const data = await response.json();
               logger.info("✅ Listing synced to database successfully", {
                 listingId: listingIdNum,
+                method: response.url?.includes('sync') ? 'sync-from-blockchain' : 'create',
               });
-              console.log("✅ Listing synced to database:", data);
+              
+              // Invalidate listings query to immediately show new listing in My Listings
+              // Use partial key match to invalidate all listing queries
+              queryClient.invalidateQueries({ queryKey: queryKeys.listings() });
+              // Invalidate portfolio to update property card balance (shares moved to marketplace)
+              if (address) {
+                queryClient.invalidateQueries({ queryKey: queryKeys.portfolio(address) });
+                // Invalidate portfolio stats for this specific property to update property detail page
+                queryClient.invalidateQueries({ queryKey: queryKeys.portfolioStats(address, tokenId) });
+              }
+              logger.info("🔄 Invalidated listings and portfolio queries to refresh My Listings and property cards");
             } else {
               const errorData = await response.text();
               logger.error("❌ Failed to sync listing to database", {
@@ -168,17 +235,15 @@ export function CreateListingForm({
                 error: errorData,
                 listingId: listingIdNum,
               });
-              console.error(
-                "❌ Failed to sync listing:",
-                response.status,
-                errorData
-              );
+              // Show error to user but don't block - transaction already succeeded
+              alert(`Listing created on blockchain but database sync failed. Listing ID: ${listingIdNum}. Please contact support or try refreshing.`);
             }
           } catch (error) {
             logger.error("❌ Error syncing listing to database", error, {
               listingId: listingIdNum,
             });
-            console.error("❌ Error syncing listing to database:", error);
+            // Show error to user but don't block - transaction already succeeded
+            alert(`Listing created on blockchain but database sync failed. Listing ID: ${listingIdNum}. Please contact support or try refreshing.`);
           } finally {
             setSyncingToDatabase(false);
             // Close form after showing success message
@@ -187,12 +252,28 @@ export function CreateListingForm({
               setAmount("");
               setPricePerShare("");
               setExtractedListingId(null);
+              // Invalidate listings query one more time to ensure it's updated
+              queryClient.invalidateQueries({ queryKey: queryKeys.listings() });
+              // Invalidate portfolio to update property card balance
+              if (address) {
+                queryClient.invalidateQueries({ queryKey: queryKeys.portfolio(address) });
+                // Invalidate portfolio stats for this specific property
+                queryClient.invalidateQueries({ queryKey: queryKeys.portfolioStats(address, tokenId) });
+              }
               onSuccess?.();
             }, 2000);
           }
         } catch (error) {
           logger.error("❌ Error extracting listingId", error);
           setSyncingToDatabase(false);
+          // Still invalidate listings in case listing was created
+          queryClient.invalidateQueries({ queryKey: queryKeys.listings() });
+          // Invalidate portfolio to update property card balance
+          if (address) {
+            queryClient.invalidateQueries({ queryKey: queryKeys.portfolio(address) });
+            // Invalidate portfolio stats for this specific property
+            queryClient.invalidateQueries({ queryKey: queryKeys.portfolioStats(address, tokenId) });
+          }
           setTimeout(() => {
             setShowForm(false);
             setAmount("");

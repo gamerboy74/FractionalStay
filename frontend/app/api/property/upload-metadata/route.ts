@@ -1,6 +1,18 @@
 import { NextRequest, NextResponse } from 'next/server';
 import axios from 'axios';
 import FormData from 'form-data';
+import { DYNAMIC_ROUTE_CONFIG } from '@/lib/api-utils';
+import { logger } from '@/lib/logger';
+import { rateLimit } from '@/lib/rate-limit';
+import { sanitizeError, createErrorResponse } from '@/lib/api-errors';
+import { supabaseAdmin } from '@/lib/supabase';
+import { uploadMultiplePropertyImages } from '@/lib/supabase-storage';
+import { isSupabaseConfigured } from '@/lib/env-validator';
+
+// Disable Next.js caching - metadata upload is a write operation
+export const dynamic = DYNAMIC_ROUTE_CONFIG.dynamic;
+export const revalidate = DYNAMIC_ROUTE_CONFIG.revalidate;
+export const fetchCache = DYNAMIC_ROUTE_CONFIG.fetchCache;
 
 // Pinata configuration
 const PINATA_JWT = process.env.PINATA_JWT!;
@@ -82,11 +94,14 @@ interface PropertyMetadata {
   totalShares: number;
   pricePerShare: number;
   expectedReturn: number;
-  images: string[]; // IPFS URLs
+  image: string; // Title/hero image URL (Supabase Storage URL - ERC1155/ERC721 standard - required)
+  titleImage: string; // Title/hero image URL (explicit field for clarity)
+  interiorImages: string[]; // Interior images array - Supabase Storage URLs (shown in property details)
+  images: string[]; // All images array (backward compatibility: [titleImage, ...interiorImages])
   documents: {
-    titleDeed?: string;
-    valuationReport?: string;
-    legalDocuments?: string;
+    titleDeed?: string; // IPFS URL (ipfs://...)
+    valuationReport?: string; // IPFS URL (ipfs://...)
+    legalDocuments?: string; // IPFS URL (ipfs://...)
   };
   amenities: string[];
   propertyDetails: {
@@ -101,15 +116,40 @@ interface PropertyMetadata {
 
 /**
  * POST /api/property/upload-metadata
- * Complete property metadata upload flow:
- * 1. Upload property images to IPFS
- * 2. Upload documents to IPFS
- * 3. Create metadata JSON with all IPFS URLs
+ * Hybrid storage property metadata upload flow:
+ * 1. Upload property images to Supabase Storage (editable, fast CDN)
+ * 2. Upload documents to Pinata/IPFS (immutable, blockchain-proof)
+ * 3. Create metadata JSON with Supabase URLs for images and IPFS URLs for documents
  * 4. Upload metadata JSON to IPFS
  * 5. Return metadataUri for contract call
  */
 export async function POST(request: NextRequest) {
   try {
+    // Rate limiting
+    const rateLimitResult = await rateLimit(request, { routeType: 'UPLOAD' });
+    if (!rateLimitResult.success) {
+      return NextResponse.json(
+        { 
+          error: 'Too many requests',
+          message: 'Rate limit exceeded. Please try again later.',
+          retryAfter: Math.ceil((rateLimitResult.reset - Date.now()) / 1000)
+        },
+        { 
+          status: 429,
+          headers: {
+            'X-RateLimit-Limit': rateLimitResult.limit.toString(),
+            'X-RateLimit-Remaining': rateLimitResult.remaining.toString(),
+            'X-RateLimit-Reset': rateLimitResult.reset.toString(),
+            'Retry-After': Math.ceil((rateLimitResult.reset - Date.now()) / 1000).toString(),
+          }
+        }
+      )
+    }
+
+    if (!PINATA_JWT) {
+      return createErrorResponse('Missing Pinata JWT on server', 500, undefined, 'CONFIG_ERROR');
+    }
+
     const formData = await request.formData();
     
     // Extract text fields
@@ -125,101 +165,190 @@ export async function POST(request: NextRequest) {
     const seller = formData.get('seller') as string;
 
     // Extract files
-    const propertyImages = formData.getAll('propertyImages') as File[];
+    const titleImage = formData.get('titleImage') as File | null;
+    const interiorImages = formData.getAll('interiorImages') as File[];
+    const propertyImages = formData.getAll('propertyImages') as File[]; // Fallback for backward compatibility
     const titleDeed = formData.get('titleDeed') as File | null;
     const valuationReport = formData.get('valuationReport') as File | null;
     const legalDocuments = formData.get('legalDocuments') as File | null;
 
-    console.log('📤 Starting IPFS upload for property:', name);
-    console.log('  - Images:', propertyImages.length);
-    console.log('  - Title Deed:', !!titleDeed);
-    console.log('  - Valuation Report:', !!valuationReport);
-    console.log('  - Legal Documents:', !!legalDocuments);
+    // Determine title image and interior images
+    // New structure: titleImage + interiorImages
+    // Fallback: use first image as title, rest as interiors (backward compatibility)
+    const finalTitleImage = titleImage || (propertyImages.length > 0 ? propertyImages[0] : null);
+    const finalInteriorImages = interiorImages.length > 0 
+      ? interiorImages 
+      : (propertyImages.length > 1 ? propertyImages.slice(1) : []);
 
-    // ===== STEP 1: Upload Property Images =====
-    const imageUrls: string[] = [];
-    const imageHashes: string[] = [];
+    logger.info('Starting hybrid storage upload for property', {
+      name,
+      hasTitleImage: !!finalTitleImage,
+      interiorImagesCount: finalInteriorImages.length,
+      hasTitleDeed: !!titleDeed,
+      hasValuationReport: !!valuationReport,
+      hasLegalDocuments: !!legalDocuments
+    });
+
+    // ===== STEP 1: Upload Title Image and Interior Images to Supabase Storage =====
     
-    for (let i = 0; i < propertyImages.length; i++) {
-      const file = propertyImages[i];
-      
-      try {
-        const upload = await uploadFileToPinata(file, {
-            name: `${name.replace(/\s+/g, '-')}-image-${i + 1}`,
-            keyvalues: {
-              propertyName: name,
-              fileType: 'property-image',
-              index: i.toString(),
-            },
-        });
-        
-        const ipfsUrl = `ipfs://${upload.IpfsHash}`;
-        imageUrls.push(ipfsUrl);
-        imageHashes.push(upload.IpfsHash);
-        console.log(`  ✅ Image ${i + 1}/${propertyImages.length} uploaded: ${upload.IpfsHash}`);
-      } catch (error) {
-        console.error(`  ❌ Failed to upload image ${i + 1}:`, error);
-        throw new Error(`Failed to upload image ${i + 1}: ${error instanceof Error ? error.message : 'Unknown error'}`);
-      }
+    // Validate Supabase is configured
+    if (!isSupabaseConfigured() || !supabaseAdmin) {
+      return createErrorResponse(
+        'Supabase Storage is not configured. Cannot upload property images.',
+        500,
+        undefined,
+        'CONFIG_ERROR'
+      );
     }
 
-    // ===== STEP 2: Upload Documents =====
+    // Validate title image exists
+    if (!finalTitleImage) {
+      throw new Error('Title image is required');
+    }
+
+    // ===== STEP 1: Upload Images and Documents in Parallel =====
+    // Images go to Supabase, documents go to Pinata/IPFS - they can upload simultaneously!
+    logger.info('Starting parallel uploads: images to Supabase, documents to Pinata/IPFS', {
+      titleImage: !!finalTitleImage,
+      interiorImagesCount: finalInteriorImages.length,
+      hasTitleDeed: !!titleDeed,
+      hasValuationReport: !!valuationReport,
+      hasLegalDocuments: !!legalDocuments
+    });
+
+    // Prepare document upload promises (they run independently)
     const documents: PropertyMetadata['documents'] = {};
     const documentHashes: { [key: string]: string } = {};
-    
+    const documentUploadPromises: Promise<void>[] = [];
+
     if (titleDeed) {
-      try {
-        const upload = await uploadFileToPinata(titleDeed, {
-            name: `${name.replace(/\s+/g, '-')}-title-deed`,
-            keyvalues: {
-              propertyName: name,
-              fileType: 'title-deed',
-            },
-        });
-        documents.titleDeed = `ipfs://${upload.IpfsHash}`;
-        documentHashes.titleDeed = upload.IpfsHash;
-        console.log('  ✅ Title deed uploaded:', upload.IpfsHash);
-      } catch (error) {
-        console.error('  ❌ Failed to upload title deed:', error);
-        throw new Error(`Failed to upload title deed: ${error instanceof Error ? error.message : 'Unknown error'}`);
-      }
+      documentUploadPromises.push(
+        uploadFileToPinata(titleDeed, {
+          name: `${name.replace(/\s+/g, '-')}-title-deed`,
+          keyvalues: {
+            propertyName: name,
+            fileType: 'title-deed',
+          },
+        }).then((upload) => {
+          documents.titleDeed = `ipfs://${upload.IpfsHash}`;
+          documentHashes.titleDeed = upload.IpfsHash;
+          logger.info('Title deed uploaded to IPFS', { hash: upload.IpfsHash });
+        }).catch((error) => {
+          logger.error('Failed to upload title deed', error);
+          throw new Error(`Failed to upload title deed: ${error instanceof Error ? error.message : 'Unknown error'}`);
+        })
+      );
     }
 
     if (valuationReport) {
-      try {
-        const upload = await uploadFileToPinata(valuationReport, {
-            name: `${name.replace(/\s+/g, '-')}-valuation-report`,
-            keyvalues: {
-              propertyName: name,
-              fileType: 'valuation-report',
-            },
-        });
-        documents.valuationReport = `ipfs://${upload.IpfsHash}`;
-        documentHashes.valuationReport = upload.IpfsHash;
-        console.log('  ✅ Valuation report uploaded:', upload.IpfsHash);
-      } catch (error) {
-        console.error('  ❌ Failed to upload valuation report:', error);
-        throw new Error(`Failed to upload valuation report: ${error instanceof Error ? error.message : 'Unknown error'}`);
-      }
+      documentUploadPromises.push(
+        uploadFileToPinata(valuationReport, {
+          name: `${name.replace(/\s+/g, '-')}-valuation-report`,
+          keyvalues: {
+            propertyName: name,
+            fileType: 'valuation-report',
+          },
+        }).then((upload) => {
+          documents.valuationReport = `ipfs://${upload.IpfsHash}`;
+          documentHashes.valuationReport = upload.IpfsHash;
+          logger.info('Valuation report uploaded to IPFS', { hash: upload.IpfsHash });
+        }).catch((error) => {
+          logger.error('Failed to upload valuation report', error);
+          throw new Error(`Failed to upload valuation report: ${error instanceof Error ? error.message : 'Unknown error'}`);
+        })
+      );
     }
 
     if (legalDocuments) {
-      try {
-        const upload = await uploadFileToPinata(legalDocuments, {
-            name: `${name.replace(/\s+/g, '-')}-legal-documents`,
-            keyvalues: {
-              propertyName: name,
-              fileType: 'legal-documents',
-            },
-        });
-        documents.legalDocuments = `ipfs://${upload.IpfsHash}`;
-        documentHashes.legalDocuments = upload.IpfsHash;
-        console.log('  ✅ Legal documents uploaded:', upload.IpfsHash);
-      } catch (error) {
-        console.error('  ❌ Failed to upload legal documents:', error);
-        throw new Error(`Failed to upload legal documents: ${error instanceof Error ? error.message : 'Unknown error'}`);
-      }
+      documentUploadPromises.push(
+        uploadFileToPinata(legalDocuments, {
+          name: `${name.replace(/\s+/g, '-')}-legal-documents`,
+          keyvalues: {
+            propertyName: name,
+            fileType: 'legal-documents',
+          },
+        }).then((upload) => {
+          documents.legalDocuments = `ipfs://${upload.IpfsHash}`;
+          documentHashes.legalDocuments = upload.IpfsHash;
+          logger.info('Legal documents uploaded to IPFS', { hash: upload.IpfsHash });
+        }).catch((error) => {
+          logger.error('Failed to upload legal documents', error);
+          throw new Error(`Failed to upload legal documents: ${error instanceof Error ? error.message : 'Unknown error'}`);
+        })
+      );
     }
+
+    // Upload images and documents in parallel
+    const [imageUploadResults, documentUploadResults] = await Promise.allSettled([
+      // Upload title image and interior images in parallel
+      Promise.all([
+        // Upload title image
+        uploadMultiplePropertyImages([finalTitleImage], {
+          propertyName: name,
+          startIndex: 0,
+        }),
+        // Upload interior images in parallel (if any)
+        finalInteriorImages.length > 0
+          ? uploadMultiplePropertyImages(finalInteriorImages, {
+              propertyName: name,
+              startIndex: 1,
+            })
+          : Promise.resolve({ success: true, files: [] }),
+      ]),
+      // Upload documents in parallel (if any)
+      documentUploadPromises.length > 0
+        ? Promise.all(documentUploadPromises)
+        : Promise.resolve([]),
+    ]);
+
+    // Process image upload results
+    if (imageUploadResults.status === 'rejected') {
+      logger.error('Image upload failed', imageUploadResults.reason);
+      throw new Error(`Failed to upload images: ${imageUploadResults.reason instanceof Error ? imageUploadResults.reason.message : 'Unknown error'}`);
+    }
+
+    const [titleImageResult, interiorImagesResult] = imageUploadResults.value;
+
+    // Validate title image upload (must succeed)
+    if (!titleImageResult.success || !titleImageResult.files || titleImageResult.files.length === 0) {
+      const errorMessage = titleImageResult.errors?.[0]?.error || 'Failed to upload title image';
+      logger.error('Title image upload failed', { errors: titleImageResult.errors });
+      throw new Error(`Failed to upload title image: ${errorMessage}`);
+    }
+
+    const titleImageUrl = titleImageResult.files[0].url;
+    logger.info('Title image uploaded successfully to Supabase', { url: titleImageUrl });
+
+    // Extract interior image URLs
+    let sortedInteriorImageUrls: string[] = [];
+    if (interiorImagesResult.success && interiorImagesResult.files && interiorImagesResult.files.length > 0) {
+      const sortedInteriorImages = interiorImagesResult.files.sort((a, b) => a.index - b.index);
+      sortedInteriorImageUrls = sortedInteriorImages.map(img => img.url);
+      logger.info('Interior images uploaded successfully to Supabase', { count: sortedInteriorImageUrls.length });
+    } else if (finalInteriorImages.length > 0) {
+      const errors = 'errors' in interiorImagesResult ? interiorImagesResult.errors || [] : [];
+      logger.warn('Some interior images failed to upload', { errors });
+      // Don't fail the whole upload if interior images fail
+    }
+
+    // Process document upload results
+    if (documentUploadResults.status === 'rejected') {
+      logger.error('Document upload failed', documentUploadResults.reason);
+      throw new Error(`Failed to upload documents: ${documentUploadResults.reason instanceof Error ? documentUploadResults.reason.message : 'Unknown error'}`);
+    }
+
+    if (documentUploadPromises.length > 0) {
+      logger.info('All documents uploaded successfully to IPFS', { count: documentUploadPromises.length });
+    }
+
+    logger.info('All uploads complete (images to Supabase, documents to IPFS)', {
+      titleImage: !!titleImageUrl,
+      interiorImagesCount: sortedInteriorImageUrls.length,
+      documentsCount: Object.keys(documents).length
+    });
+
+    // Combine all images for backward compatibility: [titleImage, ...interiorImages]
+    const allImageUrls = [titleImageUrl, ...sortedInteriorImageUrls];
 
     // ===== STEP 3: Create Metadata JSON =====
     const metadata: PropertyMetadata = {
@@ -230,7 +359,10 @@ export async function POST(request: NextRequest) {
       totalShares,
       pricePerShare,
       expectedReturn,
-      images: imageUrls,
+      image: titleImageUrl, // Primary image (ERC1155/ERC721 standard - required by marketplaces/explorers)
+      titleImage: titleImageUrl, // Explicit title/hero image
+      interiorImages: sortedInteriorImageUrls, // Interior images array
+      images: allImageUrls, // All images array (backward compatibility: [titleImage, ...interiorImages])
       documents,
       amenities,
       propertyDetails,
@@ -250,20 +382,24 @@ export async function POST(request: NextRequest) {
       });
 
       const metadataUri = `ipfs://${metadataUpload.IpfsHash}`;
-      console.log('  ✅ Metadata JSON uploaded:', metadataUpload.IpfsHash);
-      console.log('🎉 IPFS upload complete!');
+      logger.info('Metadata JSON uploaded', { hash: metadataUpload.IpfsHash });
+      logger.info('IPFS upload complete', { propertyName: name });
 
       // ===== STEP 5: Return Response =====
       return NextResponse.json({
         success: true,
         metadataUri,
         metadataHash: metadataUpload.IpfsHash,
-        imageHashes,
-        documentHashes,
+        titleImageUrl, // Title/hero image URL
+        interiorImageUrls: sortedInteriorImageUrls, // Interior images URLs
+        imageUrls: allImageUrls, // All images (backward compatibility)
+        documentHashes, // IPFS hashes for documents
         // Gateway URLs for preview/verification
         gateway: {
           metadata: `https://${PINATA_GATEWAY}/ipfs/${metadataUpload.IpfsHash}`,
-          images: imageHashes.map(hash => `https://${PINATA_GATEWAY}/ipfs/${hash}`),
+          titleImage: titleImageUrl, // Title image
+          interiorImages: sortedInteriorImageUrls, // Interior images
+          images: allImageUrls, // All images (backward compatibility)
           documents: Object.entries(documentHashes).reduce((acc, [key, hash]) => ({
             ...acc,
             [key]: `https://${PINATA_GATEWAY}/ipfs/${hash}`,
@@ -272,18 +408,19 @@ export async function POST(request: NextRequest) {
       });
 
     } catch (error) {
-      console.error('  ❌ Failed to upload metadata JSON:', error);
+      logger.error('Failed to upload metadata JSON', error);
       throw new Error(`Failed to upload metadata JSON: ${error instanceof Error ? error.message : 'Unknown error'}`);
     }
 
-  } catch (error) {
-    console.error('❌ Property metadata upload error:', error);
-    return NextResponse.json(
-      { 
-        success: false, 
-        error: error instanceof Error ? error.message : 'Unknown error occurred',
-      },
-      { status: 500 }
+  } catch (error: unknown) {
+    logger.error('Property metadata upload error', error);
+    const sanitizedError = sanitizeError(error, true); // Include details for debugging
+    const errorMessage = error instanceof Error ? error.message : 'Failed to upload property metadata';
+    return createErrorResponse(
+      errorMessage || 'Failed to upload property metadata',
+      500,
+      sanitizedError,
+      'UPLOAD_ERROR'
     );
   }
 }

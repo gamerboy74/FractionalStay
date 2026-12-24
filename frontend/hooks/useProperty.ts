@@ -82,7 +82,7 @@ export function useProperties(tokenIds: number[]) {
   const publicClient = usePublicClient()
 
   const { data, isLoading, error } = useQuery({
-    queryKey: queryKeys.properties(tokenIds),
+    queryKey: ['property', 'batch', tokenIds],
     queryFn: async () => {
       if (!publicClient) {
         throw new Error('Public client not available')

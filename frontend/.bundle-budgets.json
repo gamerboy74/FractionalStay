@@ -1,0 +1,40 @@
+{
+  "budgets": [
+    {
+      "type": "initial",
+      "maximumWarning": "500kb",
+      "maximumError": "1mb"
+    },
+    {
+      "type": "anyComponentStyle",
+      "maximumWarning": "50kb",
+      "maximumError": "100kb"
+    },
+    {
+      "type": "bundle",
+      "name": "main",
+      "maximumWarning": "300kb",
+      "maximumError": "500kb"
+    },
+    {
+      "type": "bundle",
+      "name": "vendor",
+      "maximumWarning": "400kb",
+      "maximumError": "600kb"
+    },
+    {
+      "type": "bundle",
+      "name": "web3",
+      "maximumWarning": "200kb",
+      "maximumError": "300kb"
+    },
+    {
+      "type": "bundle",
+      "name": "polyfills",
+      "maximumWarning": "50kb",
+      "maximumError": "100kb"
+    }
+  ]
+}
+
+

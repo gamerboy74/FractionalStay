@@ -3,13 +3,16 @@
 import { useState } from 'react'
 import Link from 'next/link'
 import Image from 'next/image'
+import { useRouter } from 'next/navigation'
 import { useQueryClient } from '@tanstack/react-query'
-import { usePublicClient } from 'wagmi'
+import { usePublicClient, useAccount, useReadContract } from 'wagmi'
 import { formatCurrency, formatNumber, calculatePercentage } from '@/lib/utils'
 import { queryKeys } from '@/lib/queryClient'
 import { multicallRead } from '@/lib/multicall'
 import { CONTRACTS, PROPERTY_SHARE_1155_ABI } from '@/lib/contracts'
 import { InvestmentDialog } from './InvestmentDialog'
+import { useUserRole } from '@/hooks/useUserRole'
+import { logger } from '@/lib/logger'
 
 interface PropertyCardProps {
   property: {
@@ -39,48 +42,101 @@ export function PropertyCardV2({
 }: PropertyCardProps) {
   const queryClient = useQueryClient()
   const publicClient = usePublicClient()
+  const router = useRouter()
+  const { address, isConnected } = useAccount()
+  const { isRegistered, isLoading: isLoadingUser } = useUserRole()
   const [showInvestmentDialog, setShowInvestmentDialog] = useState(false)
   
-  const fundingProgress = calculatePercentage(property.sharesSold, property.totalShares)
-  const isFullyFunded = fundingProgress >= 100
-  const sharesAvailable = property.totalShares - property.sharesSold
+  // Fetch real-time totalSupply from blockchain for dynamic funding bar
+  const { data: totalSupply } = useReadContract({
+    address: CONTRACTS.PropertyShare1155,
+    abi: PROPERTY_SHARE_1155_ABI,
+    functionName: 'totalSupply',
+    args: [BigInt(property.tokenId)],
+    query: {
+      enabled: property.tokenId > 0,
+      refetchInterval: 10000, // Refetch every 10 seconds for real-time updates
+    },
+  })
+
+  // Use blockchain totalSupply for real-time updates, with fallback to prop data
+  let sharesSold = property.sharesSold
+  if (totalSupply) {
+    const totalSupplyRaw = Number(totalSupply as bigint)
+    // Use blockchain data directly, capped to totalShares
+    // If it's larger than totalShares, it might be scaled - use prop data in that case
+    sharesSold = totalSupplyRaw <= property.totalShares 
+      ? totalSupplyRaw 
+      : property.sharesSold
+  }
   
-  // Prefetch property details on hover
+  const fundingProgress = calculatePercentage(sharesSold, property.totalShares)
+  const isFullyFunded = fundingProgress >= 100
+  const sharesAvailable = property.totalShares - sharesSold
+  
+  // Prefetch property details on hover (both blockchain and API data)
   const handlePrefetch = () => {
-    if (!publicClient) return
-    
-    // Skip prefetch if property doesn't exist on-chain yet
-    // This happens when properties are in database but not yet minted on blockchain
     if (property.tokenId === 0 || !property.tokenId) return
     
+    // Prefetch blockchain data if publicClient is available
+    if (publicClient) {
+      queryClient.prefetchQuery({
+        queryKey: queryKeys.property(property.tokenId),
+        queryFn: async () => {
+          try {
+            const results = await multicallRead(publicClient, [
+              {
+                address: CONTRACTS.PropertyShare1155,
+                abi: PROPERTY_SHARE_1155_ABI,
+                functionName: 'getProperty',
+                args: [BigInt(property.tokenId)]
+              },
+              {
+                address: CONTRACTS.PropertyShare1155,
+                abi: PROPERTY_SHARE_1155_ABI,
+                functionName: 'totalSupply',
+                args: [BigInt(property.tokenId)]
+              }
+            ])
+            return {
+              property: results[0].success ? results[0].data : null,
+              totalSupply: results[1].success ? results[1].data : null
+            }
+          } catch (error) {
+            // Silently fail for prefetch - property might not exist on-chain yet
+            return { property: null, totalSupply: null }
+          }
+        },
+        staleTime: 1000 * 60 * 2
+      })
+    }
+    
+    // Prefetch API data (property details) - use same query key as usePropertyData hook
     queryClient.prefetchQuery({
       queryKey: queryKeys.property(property.tokenId),
       queryFn: async () => {
-        try {
-          const results = await multicallRead(publicClient, [
-            {
-              address: CONTRACTS.PropertyShare1155,
-              abi: PROPERTY_SHARE_1155_ABI,
-              functionName: 'getProperty',
-              args: [BigInt(property.tokenId)]
-            },
-            {
-              address: CONTRACTS.PropertyShare1155,
-              abi: PROPERTY_SHARE_1155_ABI,
-              functionName: 'totalSupply',
-              args: [BigInt(property.tokenId)]
-            }
-          ])
-          return {
-            property: results[0].success ? results[0].data : null,
-            totalSupply: results[1].success ? results[1].data : null
-          }
-        } catch (error) {
-          // Silently fail for prefetch - property might not exist on-chain yet
-          return { property: null, totalSupply: null }
-        }
+        const response = await fetch(`/api/property/${property.tokenId}`, {
+          cache: 'no-store',
+          headers: { 'Cache-Control': 'no-cache' },
+        })
+        if (!response.ok) throw new Error('Failed to fetch property')
+        return response.json()
       },
-      staleTime: 1000 * 60 * 2
+      staleTime: 1000 * 60 * 5, // 5 minutes - static data
+    })
+    
+    // Prefetch marketplace listings (only if user might need them)
+    queryClient.prefetchQuery({
+      queryKey: queryKeys.listings(),
+      queryFn: async () => {
+        const response = await fetch('/api/marketplace/listings', {
+          cache: 'no-store',
+          headers: { 'Cache-Control': 'no-cache' },
+        })
+        if (!response.ok) throw new Error('Failed to fetch listings')
+        return response.json()
+      },
+      staleTime: 1000 * 60 * 2,
     })
   }
   
@@ -100,6 +156,28 @@ export function PropertyCardV2({
   const handleInvestClick = (e: React.MouseEvent) => {
     e.preventDefault()
     e.stopPropagation()
+    
+    // Check if user is connected
+    if (!isConnected) {
+      logger.info('User not connected, redirecting to register')
+      router.push('/register')
+      return
+    }
+    
+    // Check if user is registered (wait for loading to complete)
+    if (!isLoadingUser && !isRegistered) {
+      logger.info('User not registered, redirecting to register', { address })
+      router.push('/register')
+      return
+    }
+    
+    // If still loading, wait a bit
+    if (isLoadingUser) {
+      logger.debug('Waiting for user registration check...')
+      // Don't open dialog yet, wait for registration check
+      return
+    }
+    
     setShowInvestmentDialog(true)
   }
 
@@ -178,7 +256,7 @@ export function PropertyCardV2({
             </div>
             <div className="bg-gradient-to-br from-success-50 to-success-100 rounded-lg p-3">
               <div className="text-xs text-success-700 mb-0.5">Monthly Yield</div>
-              <div className="font-bold text-success-800">~₹{Math.round(property.pricePerShare * property.expectedAPY / 100 / 12)}</div>
+              <div className="font-bold text-success-800">~${formatNumber(Math.round(property.pricePerShare * property.expectedAPY / 100 / 12))}</div>
             </div>
           </div>
 

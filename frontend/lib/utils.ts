@@ -26,10 +26,10 @@ export function formatNumber(num: number | string): string {
 }
 
 /**
- * Format currency in INR
+ * Format currency in USD (USDC)
  */
 export function formatCurrency(amount: number | string): string {
-  return `₹${formatNumber(amount)}`
+  return `$${formatNumber(amount)}`
 }
 
 /**

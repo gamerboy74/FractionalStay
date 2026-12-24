@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
+import dynamic from 'next/dynamic';
 import {
   useAccount,
   useWriteContract,
@@ -24,6 +25,7 @@ import {
 } from "lucide-react";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { Modal } from "@/components/ui/Modal";
+import { logger } from "@/lib/logger";
 
 interface PendingDeposit {
   id: string;
@@ -112,10 +114,10 @@ function AdminRevenueContent() {
         // Wait a bit for database to sync, then refresh both lists
         // This ensures the database update is committed before fetching
         setTimeout(async () => {
-          console.log("Refreshing deposits lists after approval...");
+          logger.info("Refreshing deposits lists after approval");
           await fetchPendingDeposits(); // Refresh pending list
           await fetchApprovedDeposits(); // Refresh approved list
-          console.log("Deposits lists refreshed");
+          logger.info("Deposits lists refreshed");
         }, 1000); // Delay to ensure DB update is committed and visible
 
         // Close dialog after showing success
@@ -171,7 +173,7 @@ function AdminRevenueContent() {
   // Handle transaction errors
   useEffect(() => {
     if (isTxError && txHash) {
-      console.error("Transaction failed:", txError);
+      logger.error("Transaction failed", txError);
       setError("Transaction failed on blockchain. Please try again.");
       setProgressStatus((prev) => ({
         ...prev,
@@ -209,7 +211,7 @@ function AdminRevenueContent() {
       if (error) throw error;
       setPendingDeposits(data || []);
     } catch (err: any) {
-      console.error("Error fetching deposits:", err);
+      logger.error("Error fetching deposits", err);
       setError(err.message);
     } finally {
       setLoading(false);
@@ -231,14 +233,14 @@ function AdminRevenueContent() {
         .limit(20); // Last 20 approved deposits
 
       if (error) {
-        console.error("Error fetching approved deposits:", error);
+        logger.error("Error fetching approved deposits", error);
         throw error;
       }
 
-      console.log(`Fetched ${data?.length || 0} approved deposits`);
+      logger.debug(`Fetched approved deposits`, { count: data?.length || 0 });
       setApprovedDeposits(data || []);
     } catch (err: any) {
-      console.error("Error fetching approved deposits:", err);
+      logger.error("Error fetching approved deposits", err);
       // Don't set empty array on error, keep existing data
     }
   };
@@ -269,7 +271,7 @@ function AdminRevenueContent() {
           .eq("status", "pending");
 
         if (error) {
-          console.error("Database update error:", error);
+          logger.error("Database update error", error, { depositId, propertyId });
         }
       } else {
         // Fallback: update single deposit
@@ -280,11 +282,11 @@ function AdminRevenueContent() {
           .eq("id", depositId);
 
         if (error) {
-          console.error("Database update error:", error);
+          logger.error("Database update error", error, { depositId });
         }
       }
     } catch (err) {
-      console.error("Error updating deposit status:", err);
+      logger.error("Error updating deposit status", err, { depositId });
     }
   };
 
@@ -313,7 +315,7 @@ function AdminRevenueContent() {
             return;
           }
         } catch (readError) {
-          console.error("Error checking pending distribution:", readError);
+          logger.error("Error checking pending distribution", readError);
           // Continue anyway, let the transaction fail if needed
         }
       }
@@ -1089,7 +1091,7 @@ function PropertyDepositGroup({
     try {
       await refetchStatus();
     } catch (error) {
-      console.error("Error refreshing status:", error);
+      logger.error("Error refreshing status", error);
     } finally {
       setTimeout(() => setIsRefreshingStatus(false), 1000);
     }

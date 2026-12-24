@@ -6,7 +6,7 @@ import { MarketplaceContent } from '@/components/marketplace/MarketplaceContent'
 
 export default function MarketplacePage() {
   return (
-    <ProtectedRoute requireAuth={false}>
+    <ProtectedRoute requireAuth={true} requireKYC={true}>
       <MainLayout>
         <MarketplaceContent />
       </MainLayout>

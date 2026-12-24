@@ -6,10 +6,17 @@
 const { spawn } = require('child_process');
 const PORT = process.env.PORT || 3000;
 const TUNNEL_TYPE = process.env.TUNNEL_TYPE || 'localtunnel'; // localtunnel, ngrok, cloudflare
+const NGROK_AUTHTOKEN = process.env.NGROK_AUTHTOKEN;
 
 console.log('🚀 Starting dev server with tunnel...\n');
 console.log(`📡 Tunnel type: ${TUNNEL_TYPE}`);
-console.log(`🌐 Local port: ${PORT}\n`);
+console.log(`🌐 Local port: ${PORT}`);
+if (TUNNEL_TYPE === 'ngrok' && !NGROK_AUTHTOKEN) {
+  console.log('⚠️  No NGROK_AUTHTOKEN found. Using unauthenticated session (limited).');
+  console.log('💡 Get your token from https://dashboard.ngrok.com/get-started/your-authtoken');
+  console.log('💡 Then set NGROK_AUTHTOKEN environment variable\n');
+}
+console.log();
 
 // Start Next.js dev server
 const nextDev = spawn('npx', ['next', 'dev', '-p', PORT.toString()], {
@@ -27,7 +34,11 @@ setTimeout(() => {
   
   switch (TUNNEL_TYPE) {
     case 'ngrok':
-      tunnelProcess = spawn('ngrok', ['http', PORT.toString()], {
+      const ngrokArgs = ['http', PORT.toString()];
+      if (NGROK_AUTHTOKEN) {
+        ngrokArgs.unshift('--authtoken', NGROK_AUTHTOKEN);
+      }
+      tunnelProcess = spawn('ngrok', ngrokArgs, {
         stdio: 'inherit',
         shell: true,
       });

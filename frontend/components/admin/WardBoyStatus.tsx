@@ -15,6 +15,7 @@ import {
 } from "@/lib/contracts";
 import { UserCheck, UserX, Loader2, AlertCircle } from "lucide-react";
 import { supabase } from "@/lib/supabase";
+import { logger } from "@/lib/logger";
 
 interface WardBoyStatusProps {
   tokenId: number;
@@ -55,10 +56,10 @@ export function WardBoyStatus({ tokenId }: WardBoyStatusProps) {
     },
   });
 
-  // Property exists if totalSupply > 0 (matches contract's exact check)
-  // This is the same check as: require(propertyToken.totalSupply(tokenId) > 0, "Property does not exist")
+  // Property exists if it's been created (totalSupply can be 0 until someone invests)
+  // We don't block assignment based on totalSupply - properties can have 0 supply initially
   const propertyExists =
-    !isLoadingSupply && propertySupply !== undefined && propertySupply > 0n;
+    !isLoadingSupply && propertySupply !== undefined;
 
   // Check if connected address is contract owner
   const {
@@ -77,7 +78,7 @@ export function WardBoyStatus({ tokenId }: WardBoyStatusProps) {
 
   // Debug: Log contract address and owner
   useEffect(() => {
-    console.log("🔍 WardBoyStatus Debug:", {
+    logger.debug("WardBoyStatus Debug", {
       contractAddress: CONTRACTS.RevenueSplitter,
       connectedAddress: address,
       contractOwner: contractOwner,
@@ -103,7 +104,7 @@ export function WardBoyStatus({ tokenId }: WardBoyStatusProps) {
   // Handle write errors
   useEffect(() => {
     if (writeError) {
-      console.error("Write error:", writeError);
+      logger.error("Write error", writeError);
       let errorMessage = "Transaction failed. ";
 
       // Provide more specific error messages
@@ -138,7 +139,7 @@ export function WardBoyStatus({ tokenId }: WardBoyStatusProps) {
   // Handle transaction errors
   useEffect(() => {
     if (isTxError && txError) {
-      console.error("Transaction error:", txError);
+      logger.error("Transaction error", txError);
       setError(txError.message || "Transaction failed on blockchain");
       setIsAssigning(false);
     }
@@ -185,7 +186,7 @@ export function WardBoyStatus({ tokenId }: WardBoyStatusProps) {
           }
         );
         if (error) {
-          console.error("Database upsert error:", error);
+          logger.error("Database upsert error", error);
         }
       } else {
         // If removing, deactivate
@@ -197,11 +198,11 @@ export function WardBoyStatus({ tokenId }: WardBoyStatusProps) {
           })
           .eq("property_id", tokenId);
         if (error) {
-          console.error("Database update error:", error);
+          logger.error("Database update error", error);
         }
       }
     } catch (err) {
-      console.error("Database update error:", err);
+      logger.error("Database update error", err);
     }
   };
 
@@ -240,7 +241,7 @@ export function WardBoyStatus({ tokenId }: WardBoyStatusProps) {
         return;
       }
 
-      console.log("🔍 Verifying property on-chain before transaction...", {
+      logger.debug("Verifying property on-chain before transaction", {
         tokenId,
       });
 
@@ -254,14 +255,12 @@ export function WardBoyStatus({ tokenId }: WardBoyStatusProps) {
         args: [],
       });
 
-      console.log(
-        "🔗 RevenueSplitter propertyToken address:",
-        revenueSplitterPropertyToken
-      );
-      console.log(
-        "🔗 Frontend CONTRACTS.PropertyShare1155:",
-        CONTRACTS.PropertyShare1155
-      );
+      logger.debug("RevenueSplitter propertyToken address", {
+        revenueSplitterPropertyToken,
+      });
+      logger.debug("Frontend CONTRACTS.PropertyShare1155", {
+        propertyToken: CONTRACTS.PropertyShare1155,
+      });
 
       // Check if addresses match
       const addressesMatch =
@@ -272,7 +271,7 @@ export function WardBoyStatus({ tokenId }: WardBoyStatusProps) {
         const errorMsg = `⚠️ CONTRACT ADDRESS MISMATCH DETECTED!\n\nRevenueSplitter is using PropertyShare1155 at: ${revenueSplitterPropertyToken}\nFrontend is configured with: ${CONTRACTS.PropertyShare1155}\n\nPlease update your .env.local file:\nNEXT_PUBLIC_PROPERTY_TOKEN_ADDRESS=${revenueSplitterPropertyToken}\n\nOr create the property in the correct contract (${revenueSplitterPropertyToken})`;
         setError(errorMsg);
         setIsVerifyingProperty(false);
-        console.error("❌ Address mismatch:", {
+        logger.error("Address mismatch", {
           revenueSplitterPropertyToken,
           frontendPropertyToken: CONTRACTS.PropertyShare1155,
         });
@@ -288,25 +287,20 @@ export function WardBoyStatus({ tokenId }: WardBoyStatusProps) {
         args: [BigInt(tokenId)],
       });
 
-      console.log("📊 Property totalSupply check:", {
+      logger.debug("Property totalSupply check", {
         tokenId,
         totalSupply: currentTotalSupply.toString(),
         isValid: currentTotalSupply > 0n,
         contractAddress: revenueSplitterPropertyToken,
       });
 
-      // Step 2: Validate totalSupply > 0 (contract requirement)
-      if (currentTotalSupply === undefined || currentTotalSupply === 0n) {
-        const errorMsg = `Property #${tokenId} does not exist in the PropertyShare1155 contract (${revenueSplitterPropertyToken}) or has 0 total supply.\n\nThe contract requires totalSupply > 0. Please:\n1. Create the property in the correct contract: ${revenueSplitterPropertyToken}\n2. Mint at least one share\n3. Then try assigning the ward boy again.`;
-        setError(errorMsg);
-        setIsVerifyingProperty(false);
-        console.error("❌ Property validation failed:", {
-          tokenId,
-          totalSupply: currentTotalSupply?.toString() || "undefined",
-          contractAddress: revenueSplitterPropertyToken,
-        });
-        return;
-      }
+      // Step 2: Log totalSupply for debugging (but don't block assignment)
+      // Note: Properties can have 0 totalSupply until someone invests, which is expected
+      logger.debug("Property totalSupply", {
+        tokenId,
+        totalSupply: currentTotalSupply?.toString() || "undefined",
+        contractAddress: revenueSplitterPropertyToken,
+      });
 
       // Step 3: All checks passed, proceed with transaction
       setIsVerifyingProperty(false);
@@ -318,7 +312,7 @@ export function WardBoyStatus({ tokenId }: WardBoyStatusProps) {
       // Store address for database update after transaction succeeds
       setPendingAddress(normalizedAddress);
 
-      console.log("✅ Property verified, submitting transaction...", {
+      logger.info("Property verified, submitting transaction", {
         tokenId,
         wardBoyAddress: normalizedAddress,
         totalSupply: currentTotalSupply.toString(),
@@ -333,7 +327,7 @@ export function WardBoyStatus({ tokenId }: WardBoyStatusProps) {
         gas: 150000n, // Explicit gas limit (should be enough for assignment)
       });
     } catch (err: any) {
-      console.error("❌ Assign error:", err);
+      logger.error("Assign error", err);
       setIsVerifyingProperty(false);
       setIsAssigning(false);
 
@@ -374,7 +368,7 @@ export function WardBoyStatus({ tokenId }: WardBoyStatusProps) {
         gas: 100000n, // Explicit gas limit for removal
       });
     } catch (err: any) {
-      console.error("Remove error:", err);
+      logger.error("Remove error", err);
       setError(
         err.message ||
           "Failed to remove ward boy. Please check the console for details."
@@ -474,27 +468,22 @@ export function WardBoyStatus({ tokenId }: WardBoyStatusProps) {
             </p>
           </div>
         )}
-        {!isLoadingSupply && !propertyExists && (
-          <div className="bg-red-50 border-2 border-red-200 rounded-lg p-3 flex items-start gap-2">
-            <AlertCircle className="w-4 h-4 text-red-600 flex-shrink-0 mt-0.5" />
+        {!isLoadingSupply && !propertyExists && supplyError && (
+          <div className="bg-yellow-50 border-2 border-yellow-200 rounded-lg p-3 flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 text-yellow-600 flex-shrink-0 mt-0.5" />
             <div className="flex-1">
-              <p className="text-xs text-red-800 font-semibold">
-                ⚠️ Property #{tokenId} does not exist or has 0 total supply
+              <p className="text-xs text-yellow-800 font-semibold">
+                ⚠️ Could not verify property on-chain
               </p>
-              <p className="text-xs text-red-700 mt-1">
-                The contract requires totalSupply &gt; 0. The property must be
-                created on the blockchain and have at least one share minted
-                before assigning a ward boy.
+              <p className="text-xs text-yellow-700 mt-1">
                 {supplyError && (
                   <span className="block mt-1 font-mono text-xs">
                     Error: {supplyError.message}
                   </span>
                 )}
-                {propertySupply !== undefined && (
-                  <span className="block mt-1 font-semibold">
-                    Current totalSupply: {propertySupply.toString()}
-                  </span>
-                )}
+                <span className="block mt-1 text-xs">
+                  You can still try to assign a ward boy. The transaction will proceed if the property exists.
+                </span>
               </p>
             </div>
           </div>
@@ -525,7 +514,7 @@ export function WardBoyStatus({ tokenId }: WardBoyStatusProps) {
               </div>
               <button
                 onClick={async () => {
-                  console.log("🔄 Refreshing owner check...");
+                  logger.debug("Refreshing owner check");
                   await refetchOwner();
                   // Small delay then reload to ensure fresh data
                   setTimeout(() => {
@@ -556,26 +545,23 @@ export function WardBoyStatus({ tokenId }: WardBoyStatusProps) {
               <AlertCircle className="w-4 h-4 text-red-600 flex-shrink-0 mt-0.5" />
               <div className="flex-1">
                 <p className="text-xs text-red-800 font-semibold">{error}</p>
-                {writeError && (
+                {writeError && process.env.NODE_ENV === 'development' && (
                   <details className="mt-2">
                     <summary className="text-xs text-red-600 cursor-pointer hover:text-red-800">
-                      Technical Details
+                      Technical Details (Development Only)
                     </summary>
                     <pre className="text-xs text-red-700 mt-1 overflow-auto bg-red-100 p-2 rounded">
                       {(() => {
                         try {
+                          // Only show sanitized error info in development
                           const errorInfo = {
-                            message: writeError.message,
-                            name: writeError.name,
-                            cause: writeError.cause,
-                            stack: writeError.stack
-                              ?.split("\n")
-                              .slice(0, 3)
-                              .join("\n"),
+                            message: writeError.message || 'Unknown error',
+                            name: writeError.name || 'Error',
+                            // Don't expose stack traces or causes in production
                           };
                           return JSON.stringify(errorInfo, null, 2);
                         } catch {
-                          return writeError.message || String(writeError);
+                          return writeError.message || 'An error occurred';
                         }
                       })()}
                     </pre>
@@ -592,8 +578,7 @@ export function WardBoyStatus({ tokenId }: WardBoyStatusProps) {
               !wardBoyAddress ||
               isPending ||
               isVerifyingProperty ||
-              !isContractOwner ||
-              isLoadingSupply
+              !isContractOwner
             }
             className="flex-1 px-4 py-2 text-sm bg-gradient-to-r from-purple-500 to-purple-600 text-white rounded-xl hover:shadow-lg disabled:from-gray-400 disabled:to-gray-500 transition-all font-semibold"
           >

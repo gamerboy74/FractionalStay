@@ -4,6 +4,16 @@ import { getPublicClient } from '@/lib/relayer'
 import { CONTRACTS, ZK_REGISTRY_ABI, IDENTITY_SBT_ABI } from '@/lib/contracts'
 import { logger } from '@/lib/logger'
 import { getAddress } from 'viem'
+import { DYNAMIC_ROUTE_CONFIG } from '@/lib/api-utils'
+import { getNoCacheHeaders } from '@/lib/api-utils'
+import { rateLimit } from '@/lib/rate-limit'
+import { sanitizeError, createErrorResponse, handleNotFoundError } from '@/lib/api-errors'
+import { validateWalletAddress } from '@/lib/input-validator'
+
+// Disable Next.js caching - explorer data includes real-time blockchain data
+export const dynamic = DYNAMIC_ROUTE_CONFIG.dynamic
+export const revalidate = DYNAMIC_ROUTE_CONFIG.revalidate
+export const fetchCache = DYNAMIC_ROUTE_CONFIG.fetchCache
 
 /**
  * GET /api/explorer/[wallet]
@@ -14,20 +24,40 @@ export async function GET(
   { params }: { params: { wallet: string } }
 ) {
   try {
-    const wallet = params.wallet?.toLowerCase()
-
-    if (!wallet) {
+    // Rate limiting
+    const rateLimitResult = await rateLimit(request, { routeType: 'READ' });
+    if (!rateLimitResult.success) {
       return NextResponse.json(
-        { error: 'Wallet address required' },
-        { status: 400 }
-      )
+        {
+          error: 'Too many requests',
+          message: 'Rate limit exceeded. Please try again later.',
+          retryAfter: Math.ceil((rateLimitResult.reset - Date.now()) / 1000),
+        },
+        {
+          status: 429,
+          headers: {
+            'X-RateLimit-Limit': rateLimitResult.limit.toString(),
+            'X-RateLimit-Remaining': rateLimitResult.remaining.toString(),
+            'X-RateLimit-Reset': rateLimitResult.reset.toString(),
+            'Retry-After': Math.ceil(
+              (rateLimitResult.reset - Date.now()) / 1000
+            ).toString(),
+            ...getNoCacheHeaders(),
+          },
+        }
+      );
     }
 
+    // Validate wallet address
+    const validatedWallet = validateWalletAddress(params.wallet, 'wallet');
+    if (validatedWallet instanceof NextResponse) {
+      return validatedWallet;
+    }
+
+    const wallet = validatedWallet.toLowerCase();
+
     if (!supabaseAdmin) {
-      return NextResponse.json(
-        { error: 'Database not configured' },
-        { status: 500 }
-      )
+      return createErrorResponse('Database not configured', 500, undefined, 'CONFIG_ERROR');
     }
 
     // Get user data from database
@@ -39,10 +69,7 @@ export async function GET(
 
     if (userError || !user) {
       logger.warn('User not found in database', { error: userError, wallet })
-      return NextResponse.json(
-        { error: 'User not found' },
-        { status: 404 }
-      )
+      return handleNotFoundError('User')
     }
 
     // Check if user has proof and SBT
@@ -150,12 +177,17 @@ export async function GET(
       onChainSBT: !!onChainSBT
     })
 
-    return NextResponse.json(response)
-  } catch (error) {
+    return NextResponse.json(response, {
+      headers: getNoCacheHeaders(),
+    })
+  } catch (error: unknown) {
     logger.error('Explorer API error', error)
-    return NextResponse.json(
-      { error: 'Failed to fetch explorer data', details: (error as Error).message },
-      { status: 500 }
+    const sanitizedError = sanitizeError(error)
+    return createErrorResponse(
+      'Failed to fetch explorer data',
+      500,
+      sanitizedError,
+      'INTERNAL_ERROR'
     )
   }
 }

@@ -1,3 +1,30 @@
+// Conditionally use bundle analyzer if available
+let withBundleAnalyzer = (config) => config;
+try {
+  const bundleAnalyzer = require('@next/bundle-analyzer')({
+    enabled: process.env.ANALYZE === 'true',
+  });
+  withBundleAnalyzer = bundleAnalyzer;
+} catch (error) {
+  // Bundle analyzer is optional - continue without it if not available
+  console.warn('@next/bundle-analyzer not found, skipping bundle analysis');
+}
+
+// Extract Supabase hostname from environment variable for image configuration
+function getSupabaseHostname() {
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  if (!supabaseUrl) return null;
+  
+  try {
+    const url = new URL(supabaseUrl);
+    return url.hostname;
+  } catch {
+    return null;
+  }
+}
+
+const supabaseHostname = getSupabaseHostname();
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
@@ -26,7 +53,48 @@ const nextConfig = {
   compress: true,
 
   images: {
-    domains: ["ipfs.io", "gateway.pinata.cloud", "images.unsplash.com"],
+    // Add all IPFS gateways for redundancy
+    remotePatterns: [
+      {
+        protocol: 'https',
+        hostname: 'gateway.pinata.cloud',
+      },
+      {
+        protocol: 'https',
+        hostname: 'ipfs.io',
+      },
+      {
+        protocol: 'https',
+        hostname: 'cloudflare-ipfs.com',
+      },
+      {
+        protocol: 'https',
+        hostname: 'dweb.link',
+      },
+      {
+        protocol: 'https',
+        hostname: 'gateway.ipfs.io',
+      },
+      {
+        protocol: 'https',
+        hostname: 'images.unsplash.com',
+      },
+      // Add Supabase hostname dynamically if configured
+      ...(supabaseHostname ? [{
+        protocol: 'https',
+        hostname: supabaseHostname,
+      }] : []),
+    ],
+    // Legacy domains (for backward compatibility)
+    domains: ["ipfs.io", "gateway.pinata.cloud", "cloudflare-ipfs.com", "dweb.link", "gateway.ipfs.io", "images.unsplash.com"],
+    formats: ["image/avif", "image/webp"],
+    deviceSizes: [640, 750, 828, 1080, 1200, 1920, 2048, 3840],
+    imageSizes: [16, 32, 48, 64, 96, 128, 256, 384],
+    minimumCacheTTL: 60 * 60 * 24, // 24 hours - IPFS content is immutable
+    dangerouslyAllowSVG: true,
+    contentSecurityPolicy: "default-src 'self'; script-src 'none'; sandbox;",
+    // Disable optimization for IPFS (images are already optimized, and Next.js can't optimize external images)
+    unoptimized: false, // Keep false to use Next.js optimization when possible
   },
 
   // Optimize for production
@@ -39,21 +107,23 @@ const nextConfig = {
       "lucide-react",
     ],
     // Enable server components optimization
-    serverComponentsExternalPackages: ["@supabase/supabase-js"],
+    serverComponentsExternalPackages: [
+      "@supabase/supabase-js",
+      "isomorphic-dompurify", // Exclude from server-side bundling
+    ],
     // Disable optimizeCss to avoid critters dependency issue on Vercel
     // optimizeCss: true,
   },
 
   webpack: (config, { isServer, webpack }) => {
-    // Polyfill for localStorage on server-side
     if (isServer) {
+      // Exclude client-only modules from server bundle
       config.resolve.alias = {
         ...config.resolve.alias,
         "node-localstorage": false,
+        "isomorphic-dompurify": false, // Don't bundle on server
       };
-    }
-
-    if (!isServer) {
+    } else {
       // Exclude server-only modules from client bundle
       config.resolve.fallback = {
         ...config.resolve.fallback,
@@ -96,31 +166,21 @@ const nextConfig = {
         splitChunks: false,
       };
     } else {
-      // Optimize chunk splitting for client only
-      config.optimization = {
-        ...config.optimization,
-        splitChunks: {
-          chunks: "async", // Changed from 'all' to 'async'
-          cacheGroups: {
-            default: false,
-            vendors: false,
-            // Vendor chunk
-            vendor: {
-              name: "vendor",
-              chunks: "async",
-              test: /node_modules/,
-              priority: 20,
-            },
-            // Wagmi + Web3 libraries
-            web3: {
-              name: "web3",
-              test: /[\\/]node_modules[\\/](wagmi|viem|@rainbow-me|@tanstack)[\\/]/,
-              chunks: "async",
-              priority: 30,
-            },
-          },
-        },
-      };
+      // Add web3 chunk splitting for client
+      // Preserve Next.js defaults and add our custom cacheGroup
+      if (config.optimization && config.optimization.splitChunks) {
+        const splitChunks = config.optimization.splitChunks;
+        if (splitChunks.cacheGroups) {
+          // Add web3 cacheGroup to existing cacheGroups
+          splitChunks.cacheGroups.web3 = {
+            name: "web3",
+            test: /[\\/]node_modules[\\/](wagmi|viem|@rainbow-me|@tanstack|@walletconnect|@reown)[\\/]/,
+            priority: 30,
+            reuseExistingChunk: true,
+            enforce: true,
+          };
+        }
+      }
     }
 
     // Reduce webpack verbosity and suppress module warnings
@@ -147,6 +207,127 @@ const nextConfig = {
 
   // Optimize CSS
   optimizeFonts: true,
+
+  // Production optimizations
+  productionBrowserSourceMaps: false, // Disable source maps in production for smaller bundles
+  poweredByHeader: false, // Remove X-Powered-By header for security
+
+  // Security headers with enhanced CSP
+  async headers() {
+    // Get allowed origins from environment
+    const allowedOrigins = process.env.ALLOWED_ORIGINS
+      ? process.env.ALLOWED_ORIGINS.split(',').map(o => o.trim())
+      : ['http://localhost:3000', 'https://fractionalstay.vercel.app']
+
+    // Build CSP directive
+    // In development, be more permissive for analytics SDKs
+    const isDevelopment = process.env.NODE_ENV === 'development'
+    const connectSrc = [
+      "'self'",
+      "https://*.arbitrum.io",
+      "wss://*.arbitrum.io",
+      "https://*.alchemy.com",
+      "wss://*.alchemy.com",
+      "https://*.walletconnect.com",
+      "wss://*.walletconnect.com",
+      "https://*.supabase.co",
+      "wss://*.supabase.co",
+      "https://vitals.vercel-insights.com",
+      "https://*.vercel.com",
+      "https://*.vercel-insights.com",
+      "https://*.metamask.io",
+      "https://*.metamask-sdk.io",
+      "wss://*.metamask.io",
+      "https://api.metamask.io",
+      "https://*.infura.io",
+      "wss://*.infura.io",
+      "https://*.segment.io",
+      "https://*.segment.com",
+      "https://cdn.segment.com",
+      "https://api.segment.io",
+    ]
+    
+    // In development, allow more permissive connections for debugging
+    if (isDevelopment) {
+      connectSrc.push("https://*", "wss://*") // Allow all HTTPS/WSS in dev
+    }
+    
+    const cspDirective = [
+      "default-src 'self'",
+      "script-src 'self' 'unsafe-eval' 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com https://vitals.vercel-insights.com",
+      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+      "font-src 'self' https://fonts.gstatic.com data:",
+      "img-src 'self' data: https: ipfs.io gateway.pinata.cloud cloudflare-ipfs.com dweb.link gateway.ipfs.io images.unsplash.com *.supabase.co",
+      `connect-src ${connectSrc.join(' ')}`,
+      "frame-src 'self' https://*.walletconnect.com https://*.metamask.io",
+      "object-src 'none'",
+      "base-uri 'self'",
+      "form-action 'self'",
+      "frame-ancestors 'none'",
+      ...(isDevelopment ? [] : ["upgrade-insecure-requests"]), // Only in production
+    ].join('; ')
+
+    return [
+      {
+        source: "/:path*",
+        headers: [
+          {
+            key: "Content-Security-Policy",
+            value: cspDirective,
+          },
+          {
+            key: "X-Content-Type-Options",
+            value: "nosniff",
+          },
+          {
+            key: "X-Frame-Options",
+            value: "DENY",
+          },
+          {
+            key: "X-XSS-Protection",
+            value: "1; mode=block",
+          },
+          {
+            key: "Referrer-Policy",
+            value: "strict-origin-when-cross-origin",
+          },
+          {
+            key: "Permissions-Policy",
+            value: "camera=(), microphone=(), geolocation=(), payment=()",
+          },
+          {
+            key: "Strict-Transport-Security",
+            value: "max-age=31536000; includeSubDomains; preload",
+          },
+          {
+            key: "X-DNS-Prefetch-Control",
+            value: "on",
+          },
+        ],
+      },
+      {
+        source: "/api/:path*",
+        headers: [
+          {
+            key: "Access-Control-Allow-Origin",
+            value: allowedOrigins[0] || "*",
+          },
+          {
+            key: "Access-Control-Allow-Methods",
+            value: "GET, POST, PUT, DELETE, OPTIONS",
+          },
+          {
+            key: "Access-Control-Allow-Headers",
+            value: "Content-Type, Authorization, X-Requested-With",
+          },
+          {
+            key: "Access-Control-Allow-Credentials",
+            value: "true",
+          },
+        ],
+      },
+    ];
+  },
 };
 
-module.exports = nextConfig;
+module.exports = withBundleAnalyzer(nextConfig);

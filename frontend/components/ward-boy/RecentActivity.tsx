@@ -3,6 +3,7 @@
 import React, { useState, useEffect } from 'react'
 import { supabase } from '@/lib/supabase'
 import { Clock, CheckCircle, FileText } from 'lucide-react'
+import { logger } from '@/lib/logger'
 
 interface RecentActivityProps {
   address: string
@@ -41,13 +42,13 @@ export function RecentActivity({ address }: RecentActivityProps) {
           .limit(5)
 
         if (error) {
-          console.error('Error fetching activities:', error)
+          logger.error('Error fetching activities', error)
           setActivities([])
         } else {
           setActivities(data || [])
         }
       } catch (error) {
-        console.error('Error fetching activities:', error)
+        logger.error('Error fetching activities', error)
         setActivities([])
       } finally {
         setIsLoading(false)

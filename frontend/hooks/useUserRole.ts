@@ -2,6 +2,7 @@
 
 import { useAccount, useReadContract } from 'wagmi'
 import { useEffect, useState, useMemo } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import { CONTRACTS, USER_REGISTRY_ABI } from '@/lib/contracts'
 import { logger } from '@/lib/logger'
 
@@ -22,20 +23,6 @@ interface UserProfile {
  */
 export function useUserRole() {
   const { address, isConnected } = useAccount()
-  const [dbUser, setDbUser] = useState<any>(null)
-  const [isLoadingDb, setIsLoadingDb] = useState(false)
-  const [hasFetchedDb, setHasFetchedDb] = useState(false)
-  const [lastAddress, setLastAddress] = useState<string | undefined>()
-
-  // Reset when address changes
-  useEffect(() => {
-    if (address !== lastAddress) {
-      setDbUser(null)
-      setHasFetchedDb(false)
-      setIsLoadingDb(false)
-      setLastAddress(address)
-    }
-  }, [address, lastAddress])
   
   // Read user profile from blockchain
   const { data: profileData, isLoading: isLoadingChain, error, refetch } = useReadContract({
@@ -48,77 +35,53 @@ export function useUserRole() {
     }
   })
 
-  // Fetch from database as backup/supplementary data
-  useEffect(() => {
-    // Reset when address changes
-    if (!address) {
-      setDbUser(null)
-      setHasFetchedDb(false)
-      setIsLoadingDb(false)
-      return
-    }
-
-    // Don't fetch again if already fetched for this address
-    if (hasFetchedDb) {
-      return
-    }
-
-    let isMounted = true
-
-    const fetchDbUser = async () => {
-      setIsLoadingDb(true)
-      try {
-        console.log('🔍 Fetching user from database:', address)
+  // Fetch from database using React Query for caching and deduplication
+  const { data: dbUserData, isLoading: isLoadingDb, error: dbError } = useQuery({
+    queryKey: ['user', 'profile', address],
+    queryFn: async () => {
+      if (!address) return null
+      
+        logger.debug('Fetching user from database', { address })
         
-        // Add timestamp to prevent caching
-        const timestamp = Date.now()
-        const response = await fetch(`/api/users/${address}?t=${timestamp}`, {
+        const response = await fetch(`/api/users/${address}`, {
           cache: 'no-store',
           headers: {
             'Cache-Control': 'no-cache'
           }
         })
         
-        console.log('📡 Response status:', response.status)
+        logger.debug('Response status', { status: response.status, address })
         
-        if (!isMounted) return
-        
-        if (response.ok) {
-          const data = await response.json()
-          console.log('✅ User data received:', data)
-          
-          if (data.exists && isMounted) {
-            setDbUser(data.user)
-            console.log('👤 User role:', data.user.role, 'KYC:', data.user.kyc_status)
-            logger.debug('User data fetched from database', { address })
-          } else if (isMounted) {
-            console.log('❌ User not found in database')
-            setDbUser(null)
-          }
-        } else if (isMounted) {
-          console.log('⚠️ Response not OK:', response.status)
-          setDbUser(null)
-        }
-      } catch (error) {
-        if (isMounted) {
-          console.error('❌ Error fetching user:', error)
-          logger.warn('Could not fetch user from database', { error })
-          setDbUser(null)
-        }
-      } finally {
-        if (isMounted) {
-          setIsLoadingDb(false)
-          setHasFetchedDb(true)
-        }
+      if (!response.ok) {
+        logger.warn('Response not OK', { status: response.status, address })
+        return null
       }
-    }
+        
+          const data = await response.json()
+          logger.debug('User data received', { address, exists: data.exists })
+          
+      if (data.exists) {
+            logger.info('User role and KYC status', { 
+              address, 
+              role: data.user.role, 
+              kycStatus: data.user.kyc_status 
+            })
+            logger.debug('User data fetched from database', { address })
+        return data.user
+      } else {
+            logger.debug('User not found in database', { address })
+        return null
+          }
+    },
+    enabled: !!address,
+    staleTime: 1000 * 60 * 2, // 2 minutes - user data doesn't change frequently
+    gcTime: 1000 * 60 * 10, // 10 minutes
+    refetchOnWindowFocus: false,
+    refetchOnMount: false,
+    refetchOnReconnect: false,
+  })
 
-    fetchDbUser()
-
-    return () => {
-      isMounted = false
-    }
-  }, [address, hasFetchedDb])
+  const dbUser = dbUserData || null
   
   // Parse profile data (prefer blockchain, fallback to database) - memoized
   const profile = useMemo(() => {
@@ -153,7 +116,7 @@ export function useUserRole() {
   // Debug logging - only when profile actually changes
   useEffect(() => {
     if (address) {
-      console.log('🔐 Final profile:', {
+      logger.debug('Final profile', {
         address,
         role: profile.role,
         kycStatus: profile.kycStatus,
@@ -161,7 +124,7 @@ export function useUserRole() {
         fromBlockchain: !!(profileData as any)?.[5],
         fromDatabase: !!dbUser
       })
-      console.log('⏱️ Loading states:', {
+      logger.debug('Loading states', {
         isLoadingChain,
         isLoadingDb,
         totalLoading: isLoadingChain || isLoadingDb
@@ -171,13 +134,14 @@ export function useUserRole() {
   
   // Don't wait for blockchain if database has user info
   const actualLoading = dbUser ? isLoadingDb : (isLoadingChain || isLoadingDb)
+  const actualError = error || dbError
   
   return {
     role: profile.role,
     kycStatus: profile.kycStatus,
     profile,
     isLoading: actualLoading,
-    error,
+    error: actualError,
     refetch,
     isRegistered: profile.exists,
     isKYCApproved: profile.kycStatus === 'APPROVED',

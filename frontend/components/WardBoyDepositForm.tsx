@@ -1,11 +1,12 @@
 'use client'
 
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useReducer, useMemo } from 'react'
 import { useAccount, useReadContract, useWriteContract, useWaitForTransactionReceipt } from 'wagmi'
 import { parseUnits, formatUnits } from 'viem'
 import { CONTRACTS, REVENUE_SPLITTER_ABI, USDC_ABI } from '@/lib/contracts'
 import { uploadMultipleFilesToPinata, uploadJSONToPinata } from '@/lib/pinata'
 import { supabase } from '@/lib/supabase'
+import { logger } from '@/lib/logger'
 import MultiFileUpload, { BillFileWithCategory } from './MultiFileUpload'
 import { AlertCircle, CheckCircle, Loader2, ExternalLink, X } from 'lucide-react'
 import { Modal } from '@/components/ui/Modal'
@@ -39,45 +40,209 @@ interface WardBoyDepositFormProps {
   onSuccess?: () => void
 }
 
-export default function WardBoyDepositForm({ prefilledPropertyId, assignedProperties, propertyDetails: propDetails, onSuccess }: WardBoyDepositFormProps) {
-  const { address } = useAccount()
-  const [step, setStep] = useState(1)
-  const [formData, setFormData] = useState<RentDepositFormData>({
-    propertyId: prefilledPropertyId?.toString() || '',
-    propertyName: propDetails?.name || '',
-    month: new Date().toISOString().slice(0, 7), // YYYY-MM
-    grossRent: '',
-    repairs: '0',
-    utilities: '0',
-    cleaning: '0',
-    otherExpenses: '0',
-    notes: '',
-  })
-  const [billFiles, setBillFiles] = useState<BillFileWithCategory[]>([])
-  const [isSubmitting, setIsSubmitting] = useState(false)
-  const [error, setError] = useState('')
-  const [success, setSuccess] = useState('')
-  const [propertyDetails, setPropertyDetails] = useState<Array<{id: number, name: string}>>([])
-  const [isLoadingProperties, setIsLoadingProperties] = useState(false)
-  const [submittedTxHash, setSubmittedTxHash] = useState<string | null>(null)
-  const [isProcessingTransaction, setIsProcessingTransaction] = useState(false)
-  const [showProgressDialog, setShowProgressDialog] = useState(false)
-  const [progressStatus, setProgressStatus] = useState<{
+// Form state reducer
+type FormAction =
+  | { type: 'SET_STEP'; payload: number }
+  | { type: 'UPDATE_FORM_DATA'; payload: Partial<RentDepositFormData> }
+  | { type: 'SET_BILL_FILES'; payload: BillFileWithCategory[] }
+  | { type: 'RESET_FORM' }
+
+interface FormState {
+  step: number
+  formData: RentDepositFormData
+  billFiles: BillFileWithCategory[]
+}
+
+const formReducer = (state: FormState, action: FormAction): FormState => {
+  switch (action.type) {
+    case 'SET_STEP':
+      return { ...state, step: action.payload }
+    case 'UPDATE_FORM_DATA':
+      return { ...state, formData: { ...state.formData, ...action.payload } }
+    case 'SET_BILL_FILES':
+      return { ...state, billFiles: action.payload }
+    case 'RESET_FORM':
+      return {
+        step: 1,
+        formData: {
+          propertyId: '',
+          propertyName: '',
+          month: new Date().toISOString().slice(0, 7),
+          grossRent: '',
+          repairs: '0',
+          utilities: '0',
+          cleaning: '0',
+          otherExpenses: '0',
+          notes: '',
+        },
+        billFiles: [],
+      }
+    default:
+      return state
+  }
+}
+
+// Transaction state reducer
+type TransactionAction =
+  | { type: 'SET_SUBMITTING'; payload: boolean }
+  | { type: 'SET_PROCESSING'; payload: boolean }
+  | { type: 'SET_TX_HASH'; payload: string | null }
+  | { type: 'SET_DEPOSIT_TX_HASH'; payload: string | null }
+  | { type: 'SET_SHOW_PROGRESS'; payload: boolean }
+  | { type: 'UPDATE_PROGRESS_STATUS'; payload: Partial<TransactionState['progressStatus']> }
+  | { type: 'SET_PENDING_DATA'; payload: TransactionState['pendingDepositData'] }
+  | { type: 'RESET_TRANSACTION' }
+
+interface TransactionState {
+  isSubmitting: boolean
+  isProcessingTransaction: boolean
+  submittedTxHash: string | null
+  depositTxHash: string | null
+  showProgressDialog: boolean
+  progressStatus: {
     uploadingIPFS: 'pending' | 'processing' | 'completed' | 'error'
     confirmingTransaction: 'pending' | 'processing' | 'completed' | 'error'
     savingDatabase: 'pending' | 'processing' | 'completed' | 'error'
-  }>({
-    uploadingIPFS: 'pending',
-    confirmingTransaction: 'pending',
-    savingDatabase: 'pending',
-  })
-  const [pendingDepositData, setPendingDepositData] = useState<{
+  }
+  pendingDepositData: {
     billsMetadata: any[]
     summaryUpload: any
     formData: RentDepositFormData
     totalMiscellaneous: number
     netAmount: number
-  } | null>(null)
+  } | null
+}
+
+const transactionReducer = (state: TransactionState, action: TransactionAction): TransactionState => {
+  switch (action.type) {
+    case 'SET_SUBMITTING':
+      return { ...state, isSubmitting: action.payload }
+    case 'SET_PROCESSING':
+      return { ...state, isProcessingTransaction: action.payload }
+    case 'SET_TX_HASH':
+      return { ...state, submittedTxHash: action.payload }
+    case 'SET_DEPOSIT_TX_HASH':
+      return { ...state, depositTxHash: action.payload }
+    case 'SET_SHOW_PROGRESS':
+      return { ...state, showProgressDialog: action.payload }
+    case 'UPDATE_PROGRESS_STATUS':
+      return { ...state, progressStatus: { ...state.progressStatus, ...action.payload } }
+    case 'SET_PENDING_DATA':
+      return { ...state, pendingDepositData: action.payload }
+    case 'RESET_TRANSACTION':
+      return {
+        isSubmitting: false,
+        isProcessingTransaction: false,
+        submittedTxHash: null,
+        depositTxHash: null,
+        showProgressDialog: false,
+        progressStatus: {
+          uploadingIPFS: 'pending',
+          confirmingTransaction: 'pending',
+          savingDatabase: 'pending',
+        },
+        pendingDepositData: null,
+      }
+    default:
+      return state
+  }
+}
+
+// UI state reducer
+type UIAction =
+  | { type: 'SET_ERROR'; payload: string }
+  | { type: 'SET_SUCCESS'; payload: string }
+  | { type: 'CLEAR_MESSAGES' }
+
+interface UIState {
+  error: string
+  success: string
+}
+
+const uiReducer = (state: UIState, action: UIAction): UIState => {
+  switch (action.type) {
+    case 'SET_ERROR':
+      return { ...state, error: action.payload, success: '' }
+    case 'SET_SUCCESS':
+      return { ...state, success: action.payload, error: '' }
+    case 'CLEAR_MESSAGES':
+      return { error: '', success: '' }
+    default:
+      return state
+  }
+}
+
+export default function WardBoyDepositForm({ prefilledPropertyId, assignedProperties, propertyDetails: propDetails, onSuccess }: WardBoyDepositFormProps) {
+  const { address } = useAccount()
+  
+  // Form state with reducer
+  const [formState, formDispatch] = useReducer(formReducer, {
+    step: 1,
+    formData: {
+      propertyId: prefilledPropertyId?.toString() || '',
+      propertyName: propDetails?.name || '',
+      month: new Date().toISOString().slice(0, 7), // YYYY-MM
+      grossRent: '',
+      repairs: '0',
+      utilities: '0',
+      cleaning: '0',
+      otherExpenses: '0',
+      notes: '',
+    },
+    billFiles: [],
+  })
+
+  // Transaction state with reducer
+  const [transactionState, transactionDispatch] = useReducer(transactionReducer, {
+    isSubmitting: false,
+    isProcessingTransaction: false,
+    submittedTxHash: null,
+    depositTxHash: null,
+    showProgressDialog: false,
+    progressStatus: {
+      uploadingIPFS: 'pending',
+      confirmingTransaction: 'pending',
+      savingDatabase: 'pending',
+    },
+    pendingDepositData: null,
+  })
+
+  // UI state with reducer
+  const [uiState, uiDispatch] = useReducer(uiReducer, {
+    error: '',
+    success: '',
+  })
+
+  // Data fetching states (keep as useState as they're independent)
+  const [propertyDetails, setPropertyDetails] = useState<Array<{id: number, name: string}>>([])
+  const [isLoadingProperties, setIsLoadingProperties] = useState(false)
+
+  // Extract values for easier access
+  const { step, formData, billFiles } = formState
+  const {
+    isSubmitting,
+    isProcessingTransaction,
+    submittedTxHash,
+    depositTxHash,
+    showProgressDialog,
+    progressStatus,
+    pendingDepositData,
+  } = transactionState
+  const { error, success } = uiState
+
+  // Helper functions to dispatch actions
+  const setStep = (newStep: number) => formDispatch({ type: 'SET_STEP', payload: newStep })
+  const setFormData = (updates: Partial<RentDepositFormData>) => formDispatch({ type: 'UPDATE_FORM_DATA', payload: updates })
+  const setBillFiles = (files: BillFileWithCategory[]) => formDispatch({ type: 'SET_BILL_FILES', payload: files })
+  const setIsSubmitting = (value: boolean) => transactionDispatch({ type: 'SET_SUBMITTING', payload: value })
+  const setIsProcessingTransaction = (value: boolean) => transactionDispatch({ type: 'SET_PROCESSING', payload: value })
+  const setSubmittedTxHash = (hash: string | null) => transactionDispatch({ type: 'SET_TX_HASH', payload: hash })
+  const setDepositTxHash = (hash: string | null) => transactionDispatch({ type: 'SET_DEPOSIT_TX_HASH', payload: hash })
+  const setShowProgressDialog = (show: boolean) => transactionDispatch({ type: 'SET_SHOW_PROGRESS', payload: show })
+  const setProgressStatus = (updates: Partial<TransactionState['progressStatus']>) => transactionDispatch({ type: 'UPDATE_PROGRESS_STATUS', payload: updates })
+  const setPendingDepositData = (data: TransactionState['pendingDepositData']) => transactionDispatch({ type: 'SET_PENDING_DATA', payload: data })
+  const setError = (message: string) => uiDispatch({ type: 'SET_ERROR', payload: message })
+  const setSuccess = (message: string) => uiDispatch({ type: 'SET_SUCCESS', payload: message })
 
   // Check USDC balance
   const { data: usdcBalance, refetch: refetchBalance } = useReadContract({
@@ -109,8 +274,7 @@ export default function WardBoyDepositForm({ prefilledPropertyId, assignedProper
     hash: txHash,
   })
 
-  // Separate state for deposit transaction
-  const [depositTxHash, setDepositTxHash] = useState<string | null>(null)
+  // Deposit transaction hash is now in transactionState reducer
   const { 
     isLoading: isDepositTxPending, 
     isSuccess: isDepositTxSuccess,
@@ -123,7 +287,7 @@ export default function WardBoyDepositForm({ prefilledPropertyId, assignedProper
   // Handle write contract errors (e.g., user rejection)
   useEffect(() => {
     if (writeError && isProcessingTransaction) {
-      console.error('Write contract error:', writeError)
+      logger.error('Write contract error', writeError)
       let errorMessage = 'Transaction failed. '
       
       if (writeError.message?.includes('user rejected') || writeError.message?.includes('User rejected')) {
@@ -138,10 +302,9 @@ export default function WardBoyDepositForm({ prefilledPropertyId, assignedProper
       setIsProcessingTransaction(false)
       setPendingDepositData(null)
       setDepositTxHash(null)
-      setProgressStatus(prev => ({
-        ...prev,
+      setProgressStatus({
         confirmingTransaction: 'error',
-      }))
+      })
       setShowProgressDialog(false)
     }
   }, [writeError, isProcessingTransaction])
@@ -166,15 +329,14 @@ export default function WardBoyDepositForm({ prefilledPropertyId, assignedProper
   // Handle deposit transaction errors
   useEffect(() => {
     if (isDepositTxError && depositTxHash) {
-      console.error('Transaction failed:', depositTxError)
+      logger.error('Transaction failed', depositTxError)
       setError('Transaction failed on blockchain. Please try again.')
       setIsProcessingTransaction(false)
       setPendingDepositData(null)
       setDepositTxHash(null)
-      setProgressStatus(prev => ({
-        ...prev,
+      setProgressStatus({
         confirmingTransaction: 'error',
-      }))
+      })
       setShowProgressDialog(false)
     }
   }, [isDepositTxError, depositTxError, depositTxHash])
@@ -187,15 +349,14 @@ export default function WardBoyDepositForm({ prefilledPropertyId, assignedProper
       }
 
       try {
-        console.log('Transaction confirmed! Saving to database...')
+        logger.info('Transaction confirmed! Saving to database...')
         setIsProcessingTransaction(true)
         
         // Update progress: transaction confirmed, now saving to database
-        setProgressStatus(prev => ({
-          ...prev,
+        setProgressStatus({
           confirmingTransaction: 'completed',
           savingDatabase: 'processing',
-        }))
+        })
 
         if (!supabase) {
           throw new Error('Database connection not available')
@@ -223,15 +384,14 @@ export default function WardBoyDepositForm({ prefilledPropertyId, assignedProper
           })
 
         if (dbError) {
-          console.error('Database error:', dbError)
+          logger.error('Database error', dbError)
           throw new Error('Failed to save to database')
         }
 
         // Mark database save as completed
-        setProgressStatus(prev => ({
-          ...prev,
+        setProgressStatus({
           savingDatabase: 'completed',
-        }))
+        })
 
         setSubmittedTxHash(depositTxHash)
         setSuccess('Deposit submitted successfully! Waiting for admin approval.')
@@ -250,15 +410,14 @@ export default function WardBoyDepositForm({ prefilledPropertyId, assignedProper
           }
         }, 2000)
       } catch (err: any) {
-        console.error('Database update error:', err)
+        logger.error('Database update error', err)
         setError(err.message || 'Failed to save to database after transaction confirmation')
         setIsProcessingTransaction(false)
         setPendingDepositData(null)
         setDepositTxHash(null)
-        setProgressStatus(prev => ({
-          ...prev,
+        setProgressStatus({
           savingDatabase: 'error',
-        }))
+        })
         setShowProgressDialog(false)
       }
     }
@@ -282,11 +441,10 @@ export default function WardBoyDepositForm({ prefilledPropertyId, assignedProper
   // Pre-populate form when propertyDetails prop is provided
   useEffect(() => {
     if (propDetails && prefilledPropertyId) {
-      setFormData(prev => ({
-        ...prev,
+      setFormData({
         propertyId: prefilledPropertyId.toString(),
         propertyName: propDetails.name || '',
-      }))
+      })
     }
   }, [propDetails, prefilledPropertyId])
 
@@ -305,10 +463,10 @@ export default function WardBoyDepositForm({ prefilledPropertyId, assignedProper
 
         if (!error && data) {
           const propertyData = data as { name?: string } | null
-          setFormData(prev => ({ ...prev, propertyName: propertyData?.name || '' }))
+          setFormData({ propertyName: propertyData?.name || '' })
         }
       } catch (error) {
-        console.error('Error fetching property name:', error)
+        logger.error('Error fetching property name', error)
       } finally {
         setIsLoadingProperties(false)
       }
@@ -320,7 +478,7 @@ export default function WardBoyDepositForm({ prefilledPropertyId, assignedProper
   }, [formData.propertyId, propDetails])
 
   const handleInputChange = (field: keyof RentDepositFormData, value: string) => {
-    setFormData(prev => ({ ...prev, [field]: value }))
+    setFormData({ [field]: value } as Partial<RentDepositFormData>)
   }
 
   const handleApproveUSDC = async () => {
@@ -391,7 +549,7 @@ export default function WardBoyDepositForm({ prefilledPropertyId, assignedProper
       // 1. Upload bills to IPFS
       let billsMetadata: any[] = []
       if (billFiles.length > 0) {
-        console.log('Uploading bills to IPFS...')
+        logger.info('Uploading bills to IPFS...')
         billsMetadata = await uploadMultipleFilesToPinata(
           billFiles.map(file => ({
             file,
@@ -421,18 +579,17 @@ export default function WardBoyDepositForm({ prefilledPropertyId, assignedProper
         timestamp: new Date().toISOString(),
       }
 
-      console.log('Uploading summary to IPFS...')
+      logger.info('Uploading summary to IPFS...')
       const summaryUpload = await uploadJSONToPinata(
         summaryData,
         `rent-deposit-${formData.propertyId}-${formData.month}`
       )
 
       // Mark IPFS upload as completed
-      setProgressStatus(prev => ({
-        ...prev,
+      setProgressStatus({
         uploadingIPFS: 'completed',
         confirmingTransaction: 'processing',
-      }))
+      })
 
       // 3. Store deposit data for database update after transaction confirmation
       setPendingDepositData({
@@ -444,7 +601,7 @@ export default function WardBoyDepositForm({ prefilledPropertyId, assignedProper
       })
 
       // 4. Submit blockchain transaction
-      console.log('Submitting to blockchain...')
+      logger.info('Submitting to blockchain...')
       const netAmountWei = parseUnits(netAmount.toString(), 6)
       const grossRentWei = parseUnits(formData.grossRent, 6)
       const miscWei = parseUnits(totalMiscellaneous.toString(), 6)
@@ -467,14 +624,13 @@ export default function WardBoyDepositForm({ prefilledPropertyId, assignedProper
       setIsProcessingTransaction(true)
 
     } catch (err: any) {
-      console.error('Submission error:', err)
+      logger.error('Submission error', err)
       setError(err.message || 'Failed to submit deposit')
       setPendingDepositData(null)
       setIsProcessingTransaction(false)
-      setProgressStatus(prev => ({
-        ...prev,
+      setProgressStatus({
         uploadingIPFS: 'error',
-      }))
+      })
       setShowProgressDialog(false)
     } finally {
       setIsSubmitting(false)

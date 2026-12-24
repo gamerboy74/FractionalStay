@@ -1,59 +1,69 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useMemo } from 'react'
 import { useRouter } from 'next/navigation'
 import { AnimatedSection } from '@/components/ui/AnimatedSection'
+import { useAdminStats } from '@/hooks/api/useAdminStats'
+import { useAdminUsers } from '@/hooks/api/useAdminUsers'
+import { useAdminKYC } from '@/hooks/api/useAdminKYC'
+import { useAdminProperties } from '@/hooks/api/useAdminProperties'
+import dynamic from 'next/dynamic'
+
+// Lazy load heavy admin components for code splitting
+const RecentActivityInfinite = dynamic(
+  () => import('@/components/admin/RecentActivityInfinite').then((mod) => ({ default: mod.RecentActivityInfinite })),
+  {
+    loading: () => (
+      <div className="flex items-center justify-center py-12">
+        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary-600"></div>
+      </div>
+    ),
+    ssr: false,
+  }
+)
 
 export default function AdminDashboardPage() {
   const router = useRouter()
-  const [stats, setStats] = useState({
-    totalUsers: 0,
-    pendingKYC: 0,
-    activeProperties: 0,
-    totalVolume: 0,
-    loading: true
-  })
+  
+  // Use React Query hooks for data fetching
+  const { data: statsData, isLoading: statsLoading, error: statsError } = useAdminStats()
+  const { data: usersData, isLoading: usersLoading } = useAdminUsers()
+  const { data: kycData, isLoading: kycLoading } = useAdminKYC()
+  const { data: propertiesData, isLoading: propertiesLoading } = useAdminProperties()
 
-  useEffect(() => {
-    // Fetch admin stats
-    const fetchStats = async () => {
-      try {
-        const [usersRes, kycRes, propsRes] = await Promise.all([
-          fetch('/api/admin/users/list'),
-          fetch('/api/admin/kyc/list'),
-          fetch('/api/admin/properties/list')
-        ])
+  // Calculate stats from cached data - prefer stats API data, fallback to calculated from individual hooks
+  const stats = useMemo(() => {
+    const users = usersData?.users || []
+    const kycDocs = kycData?.documents || []
+    const properties = propertiesData?.properties || []
 
-        const usersData = usersRes.ok ? await usersRes.json() : { users: [] }
-        const kycData = kycRes.ok ? await kycRes.json() : { documents: [] }
-        const propsData = propsRes.ok ? await propsRes.json() : { properties: [] }
+    // Calculate total volume from properties
+    const totalVolume = properties.reduce((sum: number, prop: any) => {
+      const shares = prop.total_shares || 0
+      const price = parseFloat(prop.price_per_share || '0')
+      return sum + (shares * price)
+    }, 0)
 
-        const users = usersData.users || []
-        const kycDocs = kycData.documents || []
-        const properties = propsData.properties || []
-
-        // Calculate total volume
-        const volume = properties.reduce((sum: number, prop: any) => {
-          const shares = prop.total_shares || 0
-          const price = parseFloat(prop.price_per_share || '0')
-          return sum + (shares * price)
-        }, 0)
-
-        setStats({
-          totalUsers: users.length,
-          pendingKYC: kycDocs.filter((doc: any) => doc.status === 'PENDING').length,
-          activeProperties: properties.filter((prop: any) => prop.status === 'ACTIVE').length,
-          totalVolume: volume,
-          loading: false
-        })
-      } catch (error) {
-        console.error('Failed to fetch stats:', error)
-        setStats(prev => ({ ...prev, loading: false }))
-      }
+    return {
+      totalUsers: statsData?.stats?.totalUsers ?? users.length,
+      pendingKYC: statsData?.stats?.pendingKYC ?? kycDocs.filter((doc: any) => doc.status === 'PENDING').length,
+      activeProperties: statsData?.stats?.activeListings ?? properties.filter((prop: any) => prop.status === 'ACTIVE').length,
+      totalVolume,
+      loading: statsLoading || usersLoading || kycLoading || propertiesLoading
     }
+  }, [statsData, usersData, kycData, propertiesData, statsLoading, usersLoading, kycLoading, propertiesLoading])
 
-    fetchStats()
-  }, [])
+  // Show error state if stats fetch fails
+  if (statsError && !statsData) {
+    return (
+      <div className="space-y-8">
+        <div className="bg-red-50 border-2 border-red-200 rounded-2xl p-6">
+          <h3 className="text-lg font-bold text-red-800 mb-2">Failed to Load Dashboard</h3>
+          <p className="text-red-700">{statsError.message || 'An error occurred while loading dashboard data'}</p>
+        </div>
+      </div>
+    )
+  }
 
   const statCards = [
     {
@@ -112,7 +122,11 @@ export default function AdminDashboardPage() {
                 <div className="flex items-end justify-between">
                   <div>
                     <div className="text-3xl font-bold text-gray-900 mb-1 break-words">
-                      {stats.loading ? '...' : stat.value}
+                      {stats.loading ? (
+                        <span className="inline-block animate-pulse">...</span>
+                      ) : (
+                        stat.value
+                      )}
                     </div>
                     <div className="flex items-center gap-1 flex-wrap">
                       <span className="text-success-600 text-sm font-medium">{stat.change}</span>
@@ -191,21 +205,9 @@ export default function AdminDashboardPage() {
         </div>
       </AnimatedSection>
 
-      {/* Recent Activity */}
+      {/* Recent Activity with Infinite Scroll */}
       <AnimatedSection animation="slideUp" delay={0.2}>
-        <div className="bg-white rounded-2xl shadow-card border border-gray-100">
-          <div className="px-6 py-4 border-b border-gray-200">
-            <h3 className="text-lg font-bold text-gray-900">Recent Activity</h3>
-          </div>
-          <div className="p-6">
-            <div className="text-center py-12 text-gray-500">
-              <svg className="w-12 h-12 mx-auto mb-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-              </svg>
-              <p>No recent activity</p>
-            </div>
-          </div>
-        </div>
+        <RecentActivityInfinite initialLimit={20} />
       </AnimatedSection>
     </div>
   )

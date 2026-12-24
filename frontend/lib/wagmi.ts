@@ -6,15 +6,14 @@ import {
 } from "@rainbow-me/rainbowkit/wallets";
 import { createConfig, http, createStorage, fallback } from "wagmi";
 import { arbitrumSepolia } from "wagmi/chains";
+import { logger } from "./logger.enhanced";
 
 // Only include essential wallets to reduce bundle size
 // WalletConnect Project ID - get from https://cloud.walletconnect.com
 const walletConnectProjectId = process.env.NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID;
 
 if (!walletConnectProjectId) {
-  console.warn(
-    "⚠️ NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID not set. WalletConnect may not work properly."
-  );
+  logger.warn("NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID not set. WalletConnect may not work properly.");
 }
 
 const connectors = connectorsForWallets(
@@ -31,17 +30,15 @@ const connectors = connectorsForWallets(
 );
 
 // Multiple RPC endpoints with fallback for better reliability
-const alchemyRpc =
-  process.env.NEXT_PUBLIC_ARBITRUM_RPC_URL ||
-  "https://arb-sepolia.g.alchemy.com/v2/_dehAHJ6i1FIe7mapiiDs";
 const publicRpc = "https://sepolia-rollup.arbitrum.io/rpc";
+const primaryRpc = process.env.NEXT_PUBLIC_ARBITRUM_RPC_URL || publicRpc;
 
 export const config = createConfig({
   chains: [arbitrumSepolia],
   connectors,
   transports: {
     [arbitrumSepolia.id]: fallback([
-      http(alchemyRpc, {
+      http(primaryRpc, {
         timeout: 30_000,
         retryCount: 3,
         retryDelay: 150,
@@ -61,7 +58,8 @@ export const config = createConfig({
   multiInjectedProviderDiscovery: false,
   batch: {
     multicall: {
-      wait: 250,
+      wait: 100, // Increased wait time for better batching (reduces RPC calls)
+      batchSize: 50, // Reduced from 1024 to prevent RPC timeouts and stay within limits
     },
   },
 });

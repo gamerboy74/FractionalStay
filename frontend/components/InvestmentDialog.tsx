@@ -1,11 +1,13 @@
 'use client'
 
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useMemo } from 'react'
 import { useAccount, useReadContract, useWriteContract, useWaitForTransactionReceipt } from 'wagmi'
+import { useRouter } from 'next/navigation'
 import { parseUnits, formatUnits } from 'viem'
 import { CONTRACTS } from '@/lib/contracts'
 import { X, Check, Loader2, AlertCircle, TrendingUp, DollarSign } from 'lucide-react'
 import { logger } from '@/lib/logger'
+import { useUserRole } from '@/hooks/useUserRole'
 
 // ERC20 ABI for USDC approve function
 const ERC20_ABI = [
@@ -91,13 +93,50 @@ export function InvestmentDialog({
   availableShares,
   onSuccess
 }: InvestmentDialogProps) {
-  const { address } = useAccount()
+  const { address, isConnected } = useAccount()
+  const router = useRouter()
+  const { isRegistered, isLoading: isLoadingUser } = useUserRole()
   const [step, setStep] = useState<InvestmentStep>('input')
   const [sharesToBuy, setSharesToBuy] = useState(10)
   const [errorMessage, setErrorMessage] = useState('')
   
-  const totalCost = sharesToBuy * pricePerShare
-  const totalCostInUSDC = parseUnits(totalCost.toString(), 6) // USDC has 6 decimals
+  // Check registration when dialog opens
+  useEffect(() => {
+    if (isOpen && !isLoadingUser) {
+      if (!isConnected) {
+        logger.info('User not connected, redirecting to register')
+        onClose()
+        router.push('/register')
+        return
+      }
+      
+      if (!isRegistered) {
+        logger.info('User not registered, redirecting to register', { address })
+        onClose()
+        router.push('/register')
+        return
+      }
+    }
+  }, [isOpen, isConnected, isRegistered, isLoadingUser, address, router, onClose])
+  
+  // Safely calculate totalCost with validation
+  const safeSharesToBuy = Number(sharesToBuy) || 0
+  const safePricePerShare = Number(pricePerShare) || 0
+  const safeAvailableShares = Number(availableShares) || 0
+  const totalCost = safeSharesToBuy * safePricePerShare
+  
+  // Only calculate totalCostInUSDC if we have valid numbers
+  const totalCostInUSDC = useMemo(() => {
+    if (isNaN(totalCost) || totalCost <= 0) {
+      return BigInt(0)
+    }
+    try {
+      return parseUnits(totalCost.toFixed(6), 6) // USDC has 6 decimals
+    } catch (error) {
+      logger.error('Failed to parse totalCost to USDC units', { totalCost, error })
+      return BigInt(0)
+    }
+  }, [totalCost])
 
   // Check USDC balance
   const { data: usdcBalance } = useReadContract({
@@ -304,8 +343,8 @@ export function InvestmentDialog({
       setStep('error')
       return
     }
-    if (sharesToBuy > availableShares) {
-      setErrorMessage(`Only ${availableShares} shares available`)
+    if (sharesToBuy > safeAvailableShares) {
+      setErrorMessage(`Only ${safeAvailableShares} shares available`)
       setStep('error')
       return
     }
@@ -321,7 +360,7 @@ export function InvestmentDialog({
   if (!isOpen) return null
 
   const formattedBalance = usdcBalance ? formatUnits(usdcBalance, 6) : '0'
-  const monthlyEstimatedReturn = (totalCost * 0.008).toFixed(2) // 0.8% monthly
+  const monthlyEstimatedReturn = (isNaN(totalCost) || totalCost <= 0 ? 0 : totalCost * 0.008).toFixed(2) // 0.8% monthly
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm animate-in fade-in duration-200">
@@ -366,13 +405,13 @@ export function InvestmentDialog({
                   <input
                     type="number"
                     min="1"
-                    max={availableShares}
+                    max={safeAvailableShares}
                     value={sharesToBuy}
-                    onChange={(e) => setSharesToBuy(Math.max(1, Math.min(availableShares, parseInt(e.target.value) || 1)))}
+                    onChange={(e) => setSharesToBuy(Math.max(1, Math.min(safeAvailableShares, parseInt(e.target.value) || 1)))}
                     className="w-full px-4 py-4 text-2xl font-bold border-2 border-gray-300 rounded-xl focus:border-primary-500 focus:ring-4 focus:ring-primary-100 outline-none transition-all"
                   />
                   <div className="absolute right-4 top-1/2 -translate-y-1/2 text-sm text-gray-500">
-                    of {availableShares.toLocaleString()}
+                    of {(safeAvailableShares || 0).toLocaleString()}
                   </div>
                 </div>
                 
@@ -381,7 +420,7 @@ export function InvestmentDialog({
                   {[10, 25, 50, 100].map((amount) => (
                     <button
                       key={amount}
-                      onClick={() => setSharesToBuy(Math.min(amount, availableShares))}
+                      onClick={() => setSharesToBuy(Math.min(amount, safeAvailableShares))}
                       className="py-2 px-3 text-sm font-semibold border-2 border-gray-200 rounded-lg hover:border-primary-500 hover:bg-primary-50 transition-all"
                     >
                       {amount}
@@ -394,7 +433,7 @@ export function InvestmentDialog({
               <div className="space-y-3 p-4 bg-gray-50 rounded-xl">
                 <div className="flex justify-between items-center">
                   <span className="text-gray-600">Price per Share</span>
-                  <span className="font-semibold text-gray-900">${pricePerShare.toFixed(2)}</span>
+                  <span className="font-semibold text-gray-900">${(safePricePerShare || 0).toFixed(2)}</span>
                 </div>
                 <div className="flex justify-between items-center">
                   <span className="text-gray-600">Shares</span>
@@ -402,7 +441,7 @@ export function InvestmentDialog({
                 </div>
                 <div className="border-t-2 border-gray-200 pt-3 flex justify-between items-center">
                   <span className="text-lg font-bold text-gray-900">Total Cost</span>
-                  <span className="text-2xl font-bold text-primary-600">${totalCost.toFixed(2)}</span>
+                  <span className="text-2xl font-bold text-primary-600">${(isNaN(totalCost) ? 0 : totalCost).toFixed(2)}</span>
                 </div>
               </div>
 
@@ -447,7 +486,7 @@ export function InvestmentDialog({
               {/* Continue Button */}
               <button
                 onClick={handleContinue}
-                disabled={!hasEnoughBalance || sharesToBuy < 1 || sharesToBuy > availableShares || (!isLoadingProperty && !propertyExists)}
+                disabled={!hasEnoughBalance || sharesToBuy < 1 || sharesToBuy > safeAvailableShares || (!isLoadingProperty && !propertyExists)}
                 className="w-full py-4 bg-gradient-to-r from-primary-600 to-web3-600 text-white font-bold rounded-xl hover:shadow-lg disabled:opacity-50 disabled:cursor-not-allowed transition-all text-lg"
               >
                 Continue to {hasEnoughAllowance ? 'Purchase' : 'Approval'}
@@ -456,7 +495,7 @@ export function InvestmentDialog({
               {!hasEnoughBalance && (
                 <div className="flex items-center gap-2 text-amber-700 bg-amber-50 p-3 rounded-lg">
                   <AlertCircle className="w-5 h-5 flex-shrink-0" />
-                  <span className="text-sm">Insufficient USDC balance. You need ${totalCost.toFixed(2)} USDC.</span>
+                  <span className="text-sm">Insufficient USDC balance. You need ${(isNaN(totalCost) ? 0 : totalCost).toFixed(2)} USDC.</span>
                 </div>
               )}
             </div>
@@ -471,14 +510,14 @@ export function InvestmentDialog({
               <div>
                 <h3 className="text-2xl font-bold text-gray-900 mb-2">Approve USDC</h3>
                 <p className="text-gray-600">
-                  First, you need to approve the contract to spend ${totalCost.toFixed(2)} USDC on your behalf.
+                  First, you need to approve the contract to spend ${(isNaN(totalCost) ? 0 : totalCost).toFixed(2)} USDC on your behalf.
                 </p>
               </div>
               <div className="p-4 bg-blue-50 rounded-xl text-left">
                 <div className="text-sm text-gray-700 space-y-2">
                   <div className="flex justify-between">
                     <span>Amount to approve:</span>
-                    <span className="font-bold">${totalCost.toFixed(2)} USDC</span>
+                    <span className="font-bold">${(isNaN(totalCost) ? 0 : totalCost).toFixed(2)} USDC</span>
                   </div>
                   <div className="flex justify-between">
                     <span>Contract:</span>
@@ -525,7 +564,7 @@ export function InvestmentDialog({
               <div>
                 <h3 className="text-2xl font-bold text-gray-900 mb-2">Ready to Invest!</h3>
                 <p className="text-gray-600">
-                  USDC approved. Now purchase {sharesToBuy} shares for ${totalCost.toFixed(2)}.
+                  USDC approved. Now purchase {sharesToBuy} shares for ${(isNaN(totalCost) ? 0 : totalCost).toFixed(2)}.
                 </p>
               </div>
               <div className="p-4 bg-gradient-to-br from-primary-50 to-web3-50 rounded-xl border-2 border-primary-200">
@@ -536,7 +575,7 @@ export function InvestmentDialog({
                   </div>
                   <div className="flex justify-between">
                     <span>Total Investment:</span>
-                    <span className="font-bold text-primary-600">${totalCost.toFixed(2)} USDC</span>
+                    <span className="font-bold text-primary-600">${(isNaN(totalCost) ? 0 : totalCost).toFixed(2)} USDC</span>
                   </div>
                   <div className="flex justify-between">
                     <span>Property:</span>
@@ -600,7 +639,7 @@ export function InvestmentDialog({
                   </div>
                   <div className="flex justify-between items-center">
                     <span>Total Invested:</span>
-                    <span className="font-bold text-lg text-green-600">${totalCost.toFixed(2)}</span>
+                    <span className="font-bold text-lg text-green-600">${(isNaN(totalCost) ? 0 : totalCost).toFixed(2)}</span>
                   </div>
                   <div className="flex justify-between items-center pt-2 border-t border-green-200">
                     <span>Est. Monthly Returns:</span>

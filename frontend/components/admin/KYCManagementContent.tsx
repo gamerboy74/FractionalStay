@@ -1,8 +1,13 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useMemo, useCallback } from 'react'
 import { useAccount } from 'wagmi'
 import { useRouter } from 'next/navigation'
+import { useAdminKYC, AdminKYCResponse } from '@/hooks/api/useAdminKYC'
+import { useQueryClient } from '@tanstack/react-query'
+import { queryKeys } from '@/lib/queryClient'
+import { logger } from '@/lib/logger'
+import { getAuthHeaders } from '@/lib/client-auth'
 
 interface KYCDocument {
   id: string
@@ -32,9 +37,7 @@ interface KYCDocument {
 export function KYCManagementContent() {
   const { address } = useAccount()
   const router = useRouter()
-  const [kycDocuments, setKycDocuments] = useState<KYCDocument[]>([])
-  const [filteredDocs, setFilteredDocs] = useState<KYCDocument[]>([])
-  const [isLoading, setIsLoading] = useState(true)
+  const queryClient = useQueryClient()
   const [filter, setFilter] = useState<'ALL' | 'PENDING' | 'APPROVED' | 'REJECTED'>('PENDING')
   const [selectedDoc, setSelectedDoc] = useState<KYCDocument | null>(null)
   const [rejectionReason, setRejectionReason] = useState('')
@@ -46,60 +49,17 @@ export function KYCManagementContent() {
     txHash?: string
   } | null>(null)
 
-  // Fetch all KYC documents
-  const fetchKYCDocuments = async () => {
-    try {
-      // Add multiple cache-busting parameters to force fresh data
-      const timestamp = Date.now()
-      const randomId = Math.random().toString(36).substring(7)
-      const response = await fetch(`/api/admin/kyc/list?t=${timestamp}&_=${timestamp}&r=${randomId}&nocache=${Date.now()}`, {
-        cache: 'no-store',
-        method: 'GET',
-        headers: {
-          'Cache-Control': 'no-cache, no-store, must-revalidate, max-age=0',
-          'Pragma': 'no-cache',
-          'Expires': '0',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-        credentials: 'same-origin',
-      })
-      if (response.ok) {
-        const data = await response.json()
-        console.log('[KYC Fetch] Documents loaded:', data.documents?.length || 0)
-        const documents = data.documents || []
-        setKycDocuments(documents)
-        
-        // Log status distribution for debugging
-        const statusCounts = documents.reduce((acc: any, d: any) => {
-          acc[d.status] = (acc[d.status] || 0) + 1
-          return acc
-        }, {})
-        console.log('[KYC Fetch] Status distribution:', statusCounts)
-      } else {
-        console.error('Failed to fetch KYC documents:', response.status, response.statusText)
-      }
-    } catch (error) {
-      console.error('Error fetching KYC documents:', error)
-    } finally {
-      setIsLoading(false)
-    }
-  }
+  // Use React Query hook for KYC documents (optimized to prevent rate limits)
+  const { data, isLoading, refetch } = useAdminKYC()
 
-  useEffect(() => {
-    fetchKYCDocuments()
-    // Refetch every 5 seconds to catch updates
-    const interval = setInterval(() => {
-      fetchKYCDocuments()
-    }, 5000)
-    return () => clearInterval(interval)
-  }, [])
+  const kycDocuments = useMemo(() => data?.documents || [], [data?.documents])
 
-  // Filter documents
-  useEffect(() => {
+  // Filter documents with useMemo
+  const filteredDocs = useMemo(() => {
     if (filter === 'ALL') {
-      setFilteredDocs(kycDocuments)
+      return kycDocuments
     } else {
-      setFilteredDocs(kycDocuments.filter(doc => doc.status === filter))
+      return kycDocuments.filter(doc => doc.status === filter)
     }
   }, [filter, kycDocuments])
 
@@ -125,9 +85,55 @@ export function KYCManagementContent() {
       })
       await new Promise(resolve => setTimeout(resolve, 500))
 
+      // Get authentication headers
+      const authHeaders = getAuthHeaders(address)
+      
+      logger.debug('KYC Approve - Auth headers check', {
+        address,
+        hasWalletAddress: !!authHeaders['x-wallet-address'],
+        hasSignature: !!authHeaders['x-signature'],
+        hasMessage: !!authHeaders['x-message'],
+        hasMessageEncoded: !!authHeaders['x-message-encoded'],
+        allHeaders: Object.keys(authHeaders),
+      })
+      
+      if (!authHeaders['x-wallet-address'] || !authHeaders['x-signature'] || !authHeaders['x-message']) {
+        logger.warn('Missing authentication headers for KYC approve', { 
+          address,
+          authHeaders,
+          sessionStorageCheck: typeof window !== 'undefined' ? {
+            authKey: `wallet_auth_${address}`,
+            hasFlag: !!sessionStorage.getItem(`wallet_auth_${address}`),
+            hasSignature: !!sessionStorage.getItem(`wallet_auth_${address}_signature`),
+            hasMessage: !!sessionStorage.getItem(`wallet_auth_${address}_message`),
+          } : 'SSR'
+        })
+        setApprovalProgress({
+          step: 'error',
+          message: 'Authentication required. Please reconnect your wallet and sign the message again.',
+          currentStepIndex: -1
+        })
+        return
+      }
+
+      // Prepare headers with auth
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      }
+      
+      if (authHeaders['x-wallet-address']) headers['x-wallet-address'] = authHeaders['x-wallet-address']
+      if (authHeaders['x-signature']) headers['x-signature'] = authHeaders['x-signature']
+      if (authHeaders['x-message']) headers['x-message'] = authHeaders['x-message']
+      if (authHeaders['x-message-encoded']) headers['x-message-encoded'] = authHeaders['x-message-encoded']
+
+      logger.debug('KYC Approve - Sending request with headers', {
+        hasAllHeaders: !!(headers['x-wallet-address'] && headers['x-signature'] && headers['x-message']),
+        headerKeys: Object.keys(headers),
+      })
+
       const response = await fetch('/api/admin/kyc/approve', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           address: userWallet,
           adminAddress: address
@@ -161,15 +167,27 @@ export function KYCManagementContent() {
         })
         await new Promise(resolve => setTimeout(resolve, 500))
 
-        // Immediately update local state optimistically
-        const normalizedWallet = (userWallet || '').toLowerCase()
-        setKycDocuments(prev => prev.map(d => {
-          const docWallet = (d.wallet_address || d.user_wallet || '').toLowerCase()
-          if (d.id === docId || docWallet === normalizedWallet) {
-            return { ...d, status: 'APPROVED' as const }
+        // Optimistically update the cache
+        queryClient.setQueryData<AdminKYCResponse>(['admin', 'kyc', address], (oldData) => {
+          if (!oldData) return oldData
+          return {
+            documents: oldData.documents.map(doc => {
+              const docWallet = (doc.wallet_address || doc.user_wallet || '').toLowerCase()
+              const normalizedWallet = (userWallet || '').toLowerCase()
+              if (docWallet === normalizedWallet) {
+                return {
+                  ...doc,
+                  status: 'APPROVED' as const,
+                  reviewed_at: new Date().toISOString(),
+                  reviewed_by: address || undefined,
+                  sbt_token_id: data.sbtTokenId || undefined,
+                  sbt_mint_tx_hash: data.sbtTxHash || undefined,
+                }
+              }
+              return doc
+            })
           }
-          return d
-        }))
+        })
 
         // Completed
         setApprovalProgress({
@@ -181,26 +199,14 @@ export function KYCManagementContent() {
 
         setSelectedDoc(null)
 
-        // Force immediate refetch and clear all caches
-        router.refresh() // Force Next.js to refresh the page data
-        await fetchKYCDocuments()
-        
-        // Retry after 2 seconds with router refresh
-        setTimeout(async () => {
-          router.refresh()
-          await fetchKYCDocuments()
+        // Single refetch after a delay to ensure data is synced (respects rate limits)
+        setTimeout(() => {
+          queryClient.invalidateQueries({ queryKey: queryKeys.adminKYC() })
         }, 2000)
-        
-        // Retry after 5 seconds with router refresh
-        setTimeout(async () => {
-          router.refresh()
-          await fetchKYCDocuments()
-        }, 5000)
 
         // Auto-close progress modal after 3 seconds
         setTimeout(() => {
           setApprovalProgress(null)
-          router.refresh() // Final refresh to ensure UI is in sync
         }, 3000)
       } else {
         const errorMsg = data.error || data.details || 'Unknown error'
@@ -209,7 +215,7 @@ export function KYCManagementContent() {
           message: `Failed to approve KYC: ${errorMsg}`,
           currentStepIndex: -1
         })
-        console.error('KYC Approval Error:', data)
+        logger.error('KYC Approval Error', data)
         
         // Auto-close error after 5 seconds
         setTimeout(() => {
@@ -240,9 +246,28 @@ export function KYCManagementContent() {
 
     setActionLoading(true)
     try {
+      // Get authentication headers
+      const authHeaders = getAuthHeaders(address)
+      
+      if (!authHeaders['x-wallet-address'] || !authHeaders['x-signature'] || !authHeaders['x-message']) {
+        logger.warn('Missing authentication headers for KYC reject', { address })
+        alert('Authentication required. Please reconnect your wallet.')
+        return
+      }
+
+      // Prepare headers with auth
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      }
+      
+      if (authHeaders['x-wallet-address']) headers['x-wallet-address'] = authHeaders['x-wallet-address']
+      if (authHeaders['x-signature']) headers['x-signature'] = authHeaders['x-signature']
+      if (authHeaders['x-message']) headers['x-message'] = authHeaders['x-message']
+      if (authHeaders['x-message-encoded']) headers['x-message-encoded'] = authHeaders['x-message-encoded']
+
       const response = await fetch('/api/admin/kyc/reject', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           address: doc.wallet_address || doc.user_wallet,
           reason: rejectionReason,
@@ -251,9 +276,32 @@ export function KYCManagementContent() {
       })
 
       if (response.ok) {
-        // Force refetch to get updated data from database (don't rely on local state update)
-        router.refresh() // Force Next.js to refresh the page data
-        await fetchKYCDocuments()
+        // Optimistically update the cache
+        queryClient.setQueryData<AdminKYCResponse>(['admin', 'kyc', address], (oldData) => {
+          if (!oldData) return oldData
+          return {
+            documents: oldData.documents.map(doc => {
+              const docWallet = (doc.wallet_address || doc.user_wallet || '').toLowerCase()
+              const rejectWallet = (doc.wallet_address || doc.user_wallet || '').toLowerCase()
+              if (docWallet === rejectWallet) {
+                return {
+                  ...doc,
+                  status: 'REJECTED' as const,
+                  reviewed_at: new Date().toISOString(),
+                  reviewed_by: address || undefined,
+                  rejection_reason: rejectionReason,
+                }
+              }
+              return doc
+            })
+          }
+        })
+
+        // Invalidate after a delay to sync with server (respects rate limits)
+        setTimeout(() => {
+          queryClient.invalidateQueries({ queryKey: queryKeys.adminKYC() })
+        }, 2000)
+
         setSelectedDoc(null)
         setRejectionReason('')
         alert('❌ KYC Rejected')

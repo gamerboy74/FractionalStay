@@ -1,13 +1,45 @@
 import { NextResponse } from 'next/server'
+import { NextRequest } from 'next/server'
 import { supabaseAdmin } from '@/lib/supabase'
 import { logger } from '@/lib/logger'
+import { REVALIDATE_ROUTE_CONFIG, CACHE_TIERS } from '@/lib/api-utils'
+import { rateLimit } from '@/lib/rate-limit'
+import { sanitizeError, createErrorResponse } from '@/lib/api-errors'
+import { validatePagination } from '@/lib/input-validator'
+import { getCachedResponse, setCachedResponse, CACHE_TTL } from '@/lib/api-cache'
+
+// Cache marketplace listings for 15-30 seconds
+export const dynamic = REVALIDATE_ROUTE_CONFIG(30).dynamic
+export const revalidate = REVALIDATE_ROUTE_CONFIG(30).revalidate
+export const fetchCache = REVALIDATE_ROUTE_CONFIG(30).fetchCache
 
 /**
  * GET /api/marketplace/listings
  * Fetch active marketplace listings from database
  */
-export async function GET(request: Request) {
+export async function GET(request: NextRequest) {
   try {
+    // Rate limiting
+    const rateLimitResult = await rateLimit(request, { routeType: 'READ' })
+    if (!rateLimitResult.success) {
+      return NextResponse.json(
+        { 
+          error: 'Too many requests',
+          message: 'Rate limit exceeded. Please try again later.',
+          retryAfter: Math.ceil((rateLimitResult.reset - Date.now()) / 1000)
+        },
+        { 
+          status: 429,
+          headers: {
+            'X-RateLimit-Limit': rateLimitResult.limit.toString(),
+            'X-RateLimit-Remaining': rateLimitResult.remaining.toString(),
+            'X-RateLimit-Reset': rateLimitResult.reset.toString(),
+            'Retry-After': Math.ceil((rateLimitResult.reset - Date.now()) / 1000).toString(),
+          }
+        }
+      )
+    }
+
     if (!supabaseAdmin) {
       return NextResponse.json(
         { error: 'Database not configured' },
@@ -15,15 +47,53 @@ export async function GET(request: Request) {
       )
     }
 
-    logger.info('Fetching marketplace listings')
+    // Parse pagination parameters
+    const { searchParams } = new URL(request.url)
+    let limit: number
+    let offset: number
+    try {
+      const pagination = validatePagination(
+        searchParams.get('limit'),
+        searchParams.get('offset'),
+        20,
+        100
+      )
+      limit = pagination.limit
+      offset = pagination.offset
+    } catch (error) {
+      return createErrorResponse(
+        'Invalid pagination parameters',
+        400,
+        sanitizeError(error),
+        'VALIDATION_ERROR'
+      )
+    }
 
-    // Fetch active listings
-    // Note: Database uses 'token_id' and 'created_at' (not 'property_token_id' and 'listed_at' from migration)
-    const { data: listings, error: listingsError } = await (supabaseAdmin as any)
+    // Check cache
+    const cacheParams = { limit, offset }
+    const cached = getCachedResponse<{ listings: unknown[]; count: number }>(
+      '/api/marketplace/listings',
+      cacheParams
+    )
+
+    if (cached) {
+      return NextResponse.json(cached, {
+        headers: {
+          ...CACHE_TIERS.DYNAMIC,
+          'X-Cache': 'HIT',
+        },
+      })
+    }
+
+    logger.info('Fetching marketplace listings', { limit, offset })
+
+    // Fetch active listings with pagination - select only needed fields
+    const { data: listings, error: listingsError, count } = await (supabaseAdmin as any)
       .from('marketplace_listings')
-      .select('*')
+      .select('id, listing_id, seller_wallet, token_id, property_name, shares_amount, price_per_share, total_price, status, created_at', { count: 'exact' })
       .eq('status', 'ACTIVE')
       .order('created_at', { ascending: false })
+      .range(offset, offset + limit - 1)
 
     if (listingsError) {
       logger.error('Error fetching listings', { error: listingsError })
@@ -111,23 +181,40 @@ export async function GET(request: Request) {
       })
       .filter((listing: any) => listing !== null)
 
-    logger.info('Marketplace listings fetched', { count: formattedListings.length })
+    logger.info('Marketplace listings fetched', { count: formattedListings.length, total: count })
 
-    return NextResponse.json({
+    const response = {
       success: true,
       listings: formattedListings,
-      count: formattedListings.length
+      count: formattedListings.length,
+      total: count || 0,
+      limit,
+      offset,
+      hasMore: (count || 0) > offset + limit,
+    }
+
+    // Cache the response
+    setCachedResponse(
+      '/api/marketplace/listings',
+      response,
+      CACHE_TTL.DYNAMIC,
+      cacheParams
+    )
+
+    return NextResponse.json(response, {
+      headers: {
+        ...CACHE_TIERS.DYNAMIC,
+        'X-Cache': 'MISS',
+      },
     })
 
-  } catch (error: any) {
-    logger.error('Error in marketplace listings API', error, {
-      message: error?.message,
-      stack: error?.stack
-    })
+  } catch (error: unknown) {
+    logger.error('Error in marketplace listings API', error)
+    const sanitizedError = sanitizeError(error)
     return NextResponse.json(
       { 
         success: false,
-        error: error?.message || 'Internal server error',
+        error: sanitizedError,
         listings: [],
         count: 0
       },

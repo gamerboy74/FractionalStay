@@ -1,23 +1,60 @@
-import { NextResponse } from 'next/server'
+import { NextRequest, NextResponse } from 'next/server'
 import { supabaseAdmin } from '@/lib/supabase'
 import { logger } from '@/lib/logger'
+import { DYNAMIC_ROUTE_CONFIG } from '@/lib/api-utils'
+import { getNoCacheHeaders } from '@/lib/api-utils'
+import { rateLimit } from '@/lib/rate-limit'
+import { sanitizeError, createErrorResponse, handleNotFoundError } from '@/lib/api-errors'
+import { validateNumber } from '@/lib/input-validator'
+
+// Disable Next.js caching - property details can change
+export const dynamic = DYNAMIC_ROUTE_CONFIG.dynamic
+export const revalidate = DYNAMIC_ROUTE_CONFIG.revalidate
+export const fetchCache = DYNAMIC_ROUTE_CONFIG.fetchCache
 
 /**
  * GET /api/property/[tokenId]
  * Fetch property details from database by token ID
  */
 export async function GET(
-  request: Request,
+  request: NextRequest,
   { params }: { params: { tokenId: string } }
 ) {
   try {
-    const tokenId = params.tokenId
+    // Rate limiting
+    const rateLimitResult = await rateLimit(request, { routeType: 'READ' })
+    if (!rateLimitResult.success) {
+      return NextResponse.json(
+        {
+          error: 'Too many requests',
+          message: 'Rate limit exceeded. Please try again later.',
+          retryAfter: Math.ceil((rateLimitResult.reset - Date.now()) / 1000),
+        },
+        {
+          status: 429,
+          headers: {
+            'X-RateLimit-Limit': rateLimitResult.limit.toString(),
+            'X-RateLimit-Remaining': rateLimitResult.remaining.toString(),
+            'X-RateLimit-Reset': rateLimitResult.reset.toString(),
+            'Retry-After': Math.ceil(
+              (rateLimitResult.reset - Date.now()) / 1000
+            ).toString(),
+            ...getNoCacheHeaders(),
+          },
+        }
+      )
+    }
+
+    // Validate token ID
+    const validatedTokenId = validateNumber(params.tokenId, 'tokenId', 0)
+    if (validatedTokenId instanceof NextResponse) {
+      return validatedTokenId
+    }
+
+    const tokenId = validatedTokenId.toString()
 
     if (!supabaseAdmin) {
-      return NextResponse.json(
-        { error: 'Database not configured' },
-        { status: 503 }
-      )
+      return createErrorResponse('Database not configured', 503, undefined, 'CONFIG_ERROR')
     }
 
     logger.info('Fetching property details', { tokenId })
@@ -33,34 +70,34 @@ export async function GET(
       // If no rows returned, it's a 404
       if (error.code === 'PGRST116') {
         logger.warn('Property not found in database', { tokenId })
-        return NextResponse.json(
-          { error: 'Property not found' },
-          { status: 404 }
-        )
+        return handleNotFoundError('Property')
       }
-      logger.error('Error fetching property', { error, tokenId })
-      return NextResponse.json(
-        { error: 'Database error' },
-        { status: 500 }
+      logger.error('Error fetching property', error, { tokenId })
+      const sanitizedError = sanitizeError(error)
+      return createErrorResponse(
+        'Database error',
+        500,
+        sanitizedError,
+        'DATABASE_ERROR'
       )
     }
 
     if (!property) {
-      return NextResponse.json(
-        { error: 'Property not found' },
-        { status: 404 }
-      )
+      return handleNotFoundError('Property')
     }
 
-    // Fetch property metadata from IPFS if available
+    // Fetch property metadata from IPFS if available (with caching)
     let metadata = null
     if (property.metadata_uri) {
       try {
-        const metadataUrl = property.metadata_uri.replace('ipfs://', 'https://gateway.pinata.cloud/ipfs/')
-        const metadataResponse = await fetch(metadataUrl)
-        if (metadataResponse.ok) {
-          metadata = await metadataResponse.json()
-          logger.debug('Fetched property metadata from IPFS', { tokenId })
+        // Use optimized metadata fetcher with caching
+        const { fetchMetadataFromIPFS } = await import('@/lib/image-utils-optimized')
+        metadata = await fetchMetadataFromIPFS(property.metadata_uri, {
+          timeout: 10000,
+          useCache: true,
+        })
+        if (metadata) {
+          logger.debug('Fetched property metadata from IPFS', { tokenId, cached: false })
         }
       } catch (err) {
         logger.warn('Could not fetch property metadata', { tokenId, error: err })
@@ -89,13 +126,18 @@ export async function GET(
     return NextResponse.json({
       success: true,
       property: propertyData
+    }, {
+      headers: getNoCacheHeaders(),
     })
 
-  } catch (error: any) {
-    logger.error('Error in property details API', { error })
-    return NextResponse.json(
-      { error: error.message || 'Failed to fetch property' },
-      { status: 500 }
+  } catch (error: unknown) {
+    logger.error('Error in property details API', error)
+    const sanitizedError = sanitizeError(error)
+    return createErrorResponse(
+      'Failed to fetch property',
+      500,
+      sanitizedError,
+      'INTERNAL_ERROR'
     )
   }
 }

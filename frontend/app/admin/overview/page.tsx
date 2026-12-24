@@ -1,54 +1,25 @@
 'use client'
 
-import { useState, useEffect } from 'react'
 import { useAuth } from '@/contexts/AuthContext'
 import { ProtectedRoute } from '@/components/ProtectedRoute'
 import { AdminLayout } from '@/components/layouts/AdminLayout'
 import Link from 'next/link'
-
-interface Stats {
-  totalUsers: number
-  totalProperties: number
-  pendingKYC: number
-  approvedKYC: number
-  activeListings: number
-  totalInvestment: string
-}
+import { useAdminStats } from '@/hooks/api/useAdminStats'
 
 function AdminOverviewContent() {
-  const { role } = useAuth()
-  const [stats, setStats] = useState<Stats>({
+  // Use React Query hook for stats - shares cache with dashboard
+  const { data, isLoading, error } = useAdminStats()
+
+  const stats = data?.stats || {
     totalUsers: 0,
     totalProperties: 0,
     pendingKYC: 0,
     approvedKYC: 0,
     activeListings: 0,
     totalInvestment: '0'
-  })
-  const [recentActivity, setRecentActivity] = useState<any[]>([])
-  const [isLoading, setIsLoading] = useState(true)
+  }
 
-  // Fetch stats
-  useEffect(() => {
-    if (role !== 'ADMIN') return
-
-    const fetchStats = async () => {
-      try {
-        const response = await fetch('/api/admin/stats')
-        if (response.ok) {
-          const data = await response.json()
-          setStats(data.stats)
-          setRecentActivity(data.recentActivity || [])
-        }
-      } catch (error) {
-        console.error('Error fetching stats:', error)
-      } finally {
-        setIsLoading(false)
-      }
-    }
-
-    fetchStats()
-  }, [role])
+  const recentActivity = data?.recentActivity || []
 
   return (
     <>
@@ -57,9 +28,15 @@ function AdminOverviewContent() {
         <p className="text-gray-600">Platform overview and management</p>
       </div>
 
-      {isLoading ? (
+      {error && !data ? (
+        <div className="bg-red-50 border-2 border-red-200 rounded-2xl p-6 mb-8">
+          <h3 className="text-lg font-bold text-red-800 mb-2">Failed to Load Stats</h3>
+          <p className="text-red-700">{error.message || 'An error occurred while loading statistics'}</p>
+        </div>
+      ) : isLoading ? (
         <div className="text-center py-12">
           <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-primary-500 mx-auto"></div>
+          <p className="mt-4 text-gray-600">Loading statistics...</p>
         </div>
       ) : (
           <>

@@ -10,6 +10,8 @@
     "build:relayer": "cd relayer-service && npm run build",
     "create-relayer-wallet": "node scripts/create-relayer-wallet.js",
     "update:cancelled-listings": "npx ts-node scripts/update-cancelled-listings-db.ts",
+    "sync-properties": "npx ts-node scripts/sync-properties-from-contract.ts",
+    "sync-listings": "npx ts-node scripts/sync-all-listings-from-contract.ts",
     "install:all": "cd contracts && npm install && cd ../frontend && npm install && cd ../relayer-service && npm install && cd ../subgraph && npm install"
   },
   "keywords": [

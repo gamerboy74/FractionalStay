@@ -167,26 +167,33 @@ export class BlockchainIndexer {
 
   /**
    * Process new blocks
+   * Optimized: Process all contracts in parallel for better performance
    */
   private async processBlocks(): Promise<void> {
     try {
-    // Get latest block number
-    const latestBlock = await publicClient.getBlockNumber()
-    
-    logger.debug({ latestBlock: Number(latestBlock) }, 'Latest block on chain')
+      // Get latest block number
+      const latestBlock = await publicClient.getBlockNumber()
+      
+      logger.debug({ latestBlock: Number(latestBlock) }, 'Latest block on chain')
 
-      // Process each contract (continue even if one fails)
-    for (const contract of CONTRACTS) {
-        try {
-      await this.processContract(contract, latestBlock)
-        } catch (error) {
+      // Process all contracts in parallel using Promise.allSettled
+      // This allows all contracts to process simultaneously and handles failures gracefully
+      const results = await Promise.allSettled(
+        CONTRACTS.map((contract) => this.processContract(contract, latestBlock))
+      )
+
+      // Log any failures but don't throw - continue processing
+      results.forEach((result, index) => {
+        if (result.status === 'rejected') {
           logger.error(
-            { error, contractAddress: contract.address },
-            'Error processing contract - continuing with next contract'
+            { 
+              error: result.reason, 
+              contractAddress: CONTRACTS[index].address 
+            },
+            'Error processing contract - continuing with other contracts'
           )
-          // Continue processing other contracts
         }
-      }
+      })
     } catch (error) {
       logger.error({ error }, 'Error in processBlocks')
       throw error

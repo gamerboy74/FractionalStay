@@ -3,7 +3,7 @@ import { arbitrumSepolia } from 'viem/chains'
 
 const client = createPublicClient({
   chain: arbitrumSepolia,
-  transport: http('https://arb-sepolia.g.alchemy.com/v2/_dehAHJ6i1FIe7mapiiDs')
+  transport: http(process.env.ARBITRUM_SEPOLIA_RPC_URL || 'https://sepolia-rollup.arbitrum.io/rpc')
 })
 
 async function main() {

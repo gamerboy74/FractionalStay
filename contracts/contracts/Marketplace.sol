@@ -7,6 +7,7 @@ import "@openzeppelin/contracts/token/ERC1155/IERC1155.sol";
 import "@openzeppelin/contracts/token/ERC1155/utils/ERC1155Holder.sol";
 import "@openzeppelin/contracts/access/Ownable.sol";
 import "./PropertyShare1155.sol";
+import "./errors/CustomErrors.sol";
 
 /**
  * @title Marketplace
@@ -87,12 +88,12 @@ contract Marketplace is ERC1155Holder, Ownable {
         uint256 amount,
         uint256 pricePerShare
     ) external {
-        require(amount > 0, "Amount must be greater than 0");
-        require(pricePerShare > 0, "Price must be greater than 0");
+        if (amount == 0) revert InvalidAmount();
+        if (pricePerShare == 0) revert InvalidPrice();
 
         // Check seller has enough shares
         uint256 balance = propertyToken.balanceOf(msg.sender, tokenId);
-        require(balance >= amount, "Insufficient shares");
+        if (balance < amount) revert InsufficientShares();
 
         // Transfer tokens to marketplace (escrow)
         propertyToken.safeTransferFrom(msg.sender, address(this), tokenId, amount, "");
@@ -117,8 +118,8 @@ contract Marketplace is ERC1155Holder, Ownable {
      */
     function cancelListing(uint256 listingId) external {
         Listing storage listing = listings[listingId];
-        require(listing.active, "Listing not active");
-        require(listing.seller == msg.sender, "Not the seller");
+        if (!listing.active) revert ListingNotActive();
+        if (listing.seller != msg.sender) revert NotTheSeller();
 
         listing.active = false;
 
@@ -135,21 +136,13 @@ contract Marketplace is ERC1155Holder, Ownable {
     }
 
     /**
-     * @dev Purchase shares from a listing
-     * @param listingId Listing ID to purchase from
+     * @dev Internal function to calculate and distribute fees
+     * @param totalPrice Total price of the purchase
+     * @param seller Address of the seller
      */
-    function purchase(uint256 listingId) external {
-        Listing storage listing = listings[listingId];
-        require(listing.active, "Listing not active");
-
-        uint256 totalPrice = listing.amount * listing.pricePerShare;
-        
-        // Calculate marketplace fee
+    function _calculateAndDistributeFee(uint256 totalPrice, address seller) internal {
         uint256 feeAmount = (totalPrice * marketplaceFeeBps) / 10000;
         uint256 sellerAmount = totalPrice - feeAmount;
-
-        // Transfer USDC from buyer
-        usdc.safeTransferFrom(msg.sender, address(this), totalPrice);
 
         // Send fee to fee recipient
         if (feeAmount > 0 && feeRecipient != address(0)) {
@@ -157,7 +150,24 @@ contract Marketplace is ERC1155Holder, Ownable {
         }
 
         // Send payment to seller
-        usdc.safeTransfer(listing.seller, sellerAmount);
+        usdc.safeTransfer(seller, sellerAmount);
+    }
+
+    /**
+     * @dev Purchase shares from a listing
+     * @param listingId Listing ID to purchase from
+     */
+    function purchase(uint256 listingId) external {
+        Listing storage listing = listings[listingId];
+        if (!listing.active) revert ListingNotActive();
+
+        uint256 totalPrice = listing.amount * listing.pricePerShare;
+
+        // Transfer USDC from buyer
+        usdc.safeTransferFrom(msg.sender, address(this), totalPrice);
+
+        // Calculate and distribute fees
+        _calculateAndDistributeFee(totalPrice, listing.seller);
 
         // Transfer tokens to buyer
         propertyToken.safeTransferFrom(
@@ -188,26 +198,17 @@ contract Marketplace is ERC1155Holder, Ownable {
      */
     function purchasePartial(uint256 listingId, uint256 amount) external {
         Listing storage listing = listings[listingId];
-        require(listing.active, "Listing not active");
-        require(amount > 0, "Amount must be greater than 0");
-        require(amount <= listing.amount, "Amount exceeds available shares");
+        if (!listing.active) revert ListingNotActive();
+        if (amount == 0) revert InvalidAmount();
+        if (amount > listing.amount) revert InsufficientShares();
 
         uint256 totalPrice = amount * listing.pricePerShare;
-        
-        // Calculate marketplace fee
-        uint256 feeAmount = (totalPrice * marketplaceFeeBps) / 10000;
-        uint256 sellerAmount = totalPrice - feeAmount;
 
         // Transfer USDC from buyer
         usdc.safeTransferFrom(msg.sender, address(this), totalPrice);
 
-        // Send fee to fee recipient
-        if (feeAmount > 0 && feeRecipient != address(0)) {
-            usdc.safeTransfer(feeRecipient, feeAmount);
-        }
-
-        // Send payment to seller
-        usdc.safeTransfer(listing.seller, sellerAmount);
+        // Calculate and distribute fees (reuse internal function)
+        _calculateAndDistributeFee(totalPrice, listing.seller);
 
         // Transfer tokens to buyer
         propertyToken.safeTransferFrom(
@@ -250,7 +251,7 @@ contract Marketplace is ERC1155Holder, Ownable {
      * @param newFeeBps New fee in basis points
      */
     function setMarketplaceFee(uint256 newFeeBps) external onlyOwner {
-        require(newFeeBps <= 1000, "Fee cannot exceed 10%");
+        if (newFeeBps > 1000) revert FeeExceedsLimit();
         marketplaceFeeBps = newFeeBps;
         emit MarketplaceFeeUpdated(newFeeBps);
     }
@@ -260,7 +261,7 @@ contract Marketplace is ERC1155Holder, Ownable {
      * @param newRecipient New fee recipient address
      */
     function setFeeRecipient(address newRecipient) external onlyOwner {
-        require(newRecipient != address(0), "Invalid address");
+        if (newRecipient == address(0)) revert InvalidAddress();
         feeRecipient = newRecipient;
         emit FeeRecipientUpdated(newRecipient);
     }

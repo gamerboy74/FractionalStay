@@ -1,5 +1,6 @@
 'use client'
 
+import React, { useMemo, useCallback } from 'react'
 import Link from 'next/link'
 import Image from 'next/image'
 import { useQueryClient } from '@tanstack/react-query'
@@ -10,6 +11,7 @@ import { formatCurrency, formatNumber, calculatePercentage } from '@/lib/utils'
 import { queryKeys } from '@/lib/queryClient'
 import { multicallRead } from '@/lib/multicall'
 import { CONTRACTS, PROPERTY_SHARE_1155_ABI } from '@/lib/contracts'
+import { getPropertyTitleImage } from '@/lib/property-images'
 import { useRouter } from 'next/navigation'
 
 interface PropertyCardProps {
@@ -32,7 +34,7 @@ interface PropertyCardProps {
   onInvest?: () => void
 }
 
-export function PropertyCard({ 
+function PropertyCardComponent({ 
   property, 
   variant = 'grid',
   showInvestButton = false,
@@ -41,11 +43,36 @@ export function PropertyCard({
   const router = useRouter()
   const queryClient = useQueryClient()
   const publicClient = usePublicClient()
-  const fundingProgress = calculatePercentage(property.sharesSold, property.totalShares)
-  const isFullyFunded = fundingProgress >= 100
   
-  // Prefetch property details on hover
-  const handlePrefetch = () => {
+  // Memoize calculated values
+  const fundingProgress = useMemo(
+    () => calculatePercentage(property.sharesSold, property.totalShares),
+    [property.sharesSold, property.totalShares]
+  )
+  const isFullyFunded = useMemo(() => fundingProgress >= 100, [fundingProgress])
+  
+  // Memoize placeholder image function
+  const getPlaceholderImage = useCallback((type: string) => {
+    const placeholders = {
+      'VILLA': 'https://images.unsplash.com/photo-1613490493576-7fde63acd811?w=800&h=600&fit=crop&q=80',
+      'APARTMENT': 'https://images.unsplash.com/photo-1545324418-cc1a3fa10c00?w=800&h=600&fit=crop&q=80',
+      'LAND': 'https://images.unsplash.com/photo-1500382017468-9049fed747ef?w=800&h=600&fit=crop&q=80',
+      'COMMERCIAL': 'https://images.unsplash.com/photo-1486406146926-c627a92ad1ab?w=800&h=600&fit=crop&q=80',
+    }
+    return placeholders[type as keyof typeof placeholders] || placeholders['VILLA']
+  }, [])
+  
+  // Memoize image URL - use titleImage from metadata if available
+  const imageUrl = useMemo(() => {
+    // Try to get title image from metadata
+    const titleImage = 'metadata' in property ? getPropertyTitleImage(property as any) : null;
+    if (titleImage) return titleImage;
+    // Fallback to property.imageUrl or placeholder
+    return property.imageUrl || getPlaceholderImage(property.propertyType);
+  }, [property.imageUrl, property.propertyType, getPlaceholderImage])
+  
+  // Memoize prefetch handler
+  const handlePrefetch = useCallback(() => {
     if (!publicClient) return
     
     queryClient.prefetchQuery({
@@ -72,20 +99,7 @@ export function PropertyCard({
       },
       staleTime: 1000 * 60 * 2
     })
-  }
-  
-  // Better placeholder images based on property type
-  const getPlaceholderImage = (type: string) => {
-    const placeholders = {
-      'VILLA': 'https://images.unsplash.com/photo-1613490493576-7fde63acd811?w=800&h=600&fit=crop&q=80',
-      'APARTMENT': 'https://images.unsplash.com/photo-1545324418-cc1a3fa10c00?w=800&h=600&fit=crop&q=80',
-      'LAND': 'https://images.unsplash.com/photo-1500382017468-9049fed747ef?w=800&h=600&fit=crop&q=80',
-      'COMMERCIAL': 'https://images.unsplash.com/photo-1486406146926-c627a92ad1ab?w=800&h=600&fit=crop&q=80',
-    }
-    return placeholders[type as keyof typeof placeholders] || placeholders['VILLA']
-  }
-  
-  const imageUrl = property.imageUrl || getPlaceholderImage(property.propertyType)
+  }, [publicClient, queryClient, property.tokenId])
   
   if (variant === 'list') {
     return (
@@ -218,11 +232,9 @@ export function PropertyCard({
               onClick={(e) => {
                 e.preventDefault()
                 e.stopPropagation()
-                // If custom onInvest callback provided, use it
                 if (onInvest) {
                   onInvest()
                 } else {
-                  // Otherwise navigate to property details page
                   router.push(`/property/${property.tokenId}`)
                 }
               }}
@@ -237,6 +249,21 @@ export function PropertyCard({
     </Card>
   )
 }
+
+// Memoized main component - only re-renders if props change
+export const PropertyCard = React.memo(PropertyCardComponent, (prevProps, nextProps) => {
+  // Custom comparison function for better memoization
+  return (
+    prevProps.property.tokenId === nextProps.property.tokenId &&
+    prevProps.property.sharesSold === nextProps.property.sharesSold &&
+    prevProps.property.totalShares === nextProps.property.totalShares &&
+    prevProps.property.imageUrl === nextProps.property.imageUrl &&
+    prevProps.variant === nextProps.variant &&
+    prevProps.showInvestButton === nextProps.showInvestButton &&
+    prevProps.onInvest === nextProps.onInvest
+  )
+})
+PropertyCard.displayName = 'PropertyCard'
 
 
 

@@ -1,29 +1,78 @@
 import { NextResponse } from 'next/server'
+import { NextRequest } from 'next/server'
 import { supabaseAdmin } from '@/lib/supabase'
 import { logger } from '@/lib/logger'
+import { DYNAMIC_ROUTE_CONFIG } from '@/lib/api-utils'
+import { getNoCacheHeaders } from '@/lib/api-utils'
+import { rateLimit } from '@/lib/rate-limit'
+import { validateTokenId } from '@/lib/input-validator'
+import { sanitizeError, createErrorResponse, handleDatabaseError } from '@/lib/api-errors'
+
+// Disable Next.js caching - property details can change
+export const dynamic = DYNAMIC_ROUTE_CONFIG.dynamic
+export const revalidate = DYNAMIC_ROUTE_CONFIG.revalidate
+export const fetchCache = DYNAMIC_ROUTE_CONFIG.fetchCache
 
 /**
  * GET /api/properties/[tokenId]
  * Fetch property details by token ID
  */
 export async function GET(
-  request: Request,
+  request: NextRequest,
   { params }: { params: { tokenId: string } }
 ) {
   try {
-    if (!supabaseAdmin) {
+    // Rate limiting
+    const rateLimitResult = await rateLimit(request, { routeType: 'READ' })
+    if (!rateLimitResult.success) {
       return NextResponse.json(
-        { error: 'Database not configured' },
-        { status: 503 }
+        { 
+          error: 'Too many requests',
+          message: 'Rate limit exceeded. Please try again later.',
+          retryAfter: Math.ceil((rateLimitResult.reset - Date.now()) / 1000)
+        },
+        { 
+          status: 429,
+          headers: {
+            'X-RateLimit-Limit': rateLimitResult.limit.toString(),
+            'X-RateLimit-Remaining': rateLimitResult.remaining.toString(),
+            'X-RateLimit-Reset': rateLimitResult.reset.toString(),
+            'Retry-After': Math.ceil((rateLimitResult.reset - Date.now()) / 1000).toString(),
+          }
+        }
       )
     }
 
-    const { tokenId } = params
+    if (!supabaseAdmin) {
+      return NextResponse.json(
+        { error: 'Database not configured' },
+        { 
+          status: 503,
+          headers: getNoCacheHeaders(),
+        }
+      )
+    }
 
+    // Validate token ID
+    let validatedTokenId: number
+    try {
+      validatedTokenId = validateTokenId(params.tokenId)
+    } catch (error) {
+      return createErrorResponse(
+        'Invalid token ID format',
+        400,
+        sanitizeError(error),
+        'VALIDATION_ERROR'
+      )
+    }
+
+    // Select all fields for property details page (needed for full property display)
+    // But we keep it as SELECT * since the details page needs all property data
+    // This is acceptable as it's a single row query by primary key
     const { data, error } = await (supabaseAdmin as any)
       .from('properties')
       .select('*')
-      .eq('token_id', tokenId)
+      .eq('token_id', validatedTokenId)
       .single()
 
     if (error) {
@@ -31,24 +80,32 @@ export async function GET(
       if (error.code === 'PGRST116') {
         return NextResponse.json(
           { exists: false },
-          { status: 404 }
+          { 
+            status: 404,
+            headers: getNoCacheHeaders(),
+          }
         )
       }
-      throw error
+      return handleDatabaseError(error, 'property fetch')
     }
 
-    logger.debug('Property fetched', { tokenId })
+    logger.debug('Property fetched', { tokenId: validatedTokenId })
 
     return NextResponse.json({
       exists: true,
       property: data
+    }, {
+      headers: getNoCacheHeaders(),
     })
 
-  } catch (error: any) {
-    logger.error('Error fetching property', { error, tokenId: params.tokenId })
-    return NextResponse.json(
-      { error: error.message || 'Failed to fetch property' },
-      { status: 500 }
+  } catch (error: unknown) {
+    logger.error('Error fetching property', error, { tokenId: params.tokenId })
+    const sanitizedError = sanitizeError(error)
+    return createErrorResponse(
+      'Failed to fetch property',
+      500,
+      sanitizedError,
+      'INTERNAL_ERROR'
     )
   }
 }
@@ -58,43 +115,84 @@ export async function GET(
  * Update property (e.g., reduce available shares after purchase)
  */
 export async function PATCH(
-  request: Request,
+  request: NextRequest,
   { params }: { params: { tokenId: string } }
 ) {
   try {
-    if (!supabaseAdmin) {
+    // Rate limiting
+    const rateLimitResult = await rateLimit(request, { routeType: 'WRITE' })
+    if (!rateLimitResult.success) {
       return NextResponse.json(
-        { error: 'Database not configured' },
-        { status: 503 }
+        { 
+          error: 'Too many requests',
+          message: 'Rate limit exceeded. Please try again later.',
+          retryAfter: Math.ceil((rateLimitResult.reset - Date.now()) / 1000)
+        },
+        { 
+          status: 429,
+          headers: {
+            'X-RateLimit-Limit': rateLimitResult.limit.toString(),
+            'X-RateLimit-Remaining': rateLimitResult.remaining.toString(),
+            'X-RateLimit-Reset': rateLimitResult.reset.toString(),
+            'Retry-After': Math.ceil((rateLimitResult.reset - Date.now()) / 1000).toString(),
+          }
+        }
       )
     }
 
-    const { tokenId } = params
+    if (!supabaseAdmin) {
+      return NextResponse.json(
+        { error: 'Database not configured' },
+        { 
+          status: 503,
+          headers: getNoCacheHeaders(),
+        }
+      )
+    }
+
+    // Validate token ID
+    let validatedTokenId: number
+    try {
+      validatedTokenId = validateTokenId(params.tokenId)
+    } catch (error) {
+      return createErrorResponse(
+        'Invalid token ID format',
+        400,
+        sanitizeError(error),
+        'VALIDATION_ERROR'
+      )
+    }
+
     const body = await request.json()
 
     const { data, error } = await (supabaseAdmin as any)
       .from('properties')
       .update(body)
-      .eq('token_id', tokenId)
+      .eq('token_id', validatedTokenId)
       .select()
       .single()
 
     if (error) {
-      throw error
+      return handleDatabaseError(error, 'property update')
     }
 
-    logger.info('Property updated', { tokenId, updates: Object.keys(body) })
+    logger.info('Property updated', { tokenId: validatedTokenId, updates: Object.keys(body) })
 
     return NextResponse.json({
       success: true,
       property: data
+    }, {
+      headers: getNoCacheHeaders(),
     })
 
-  } catch (error: any) {
-    logger.error('Error updating property', { error, tokenId: params.tokenId })
-    return NextResponse.json(
-      { error: error.message || 'Failed to update property' },
-      { status: 500 }
+  } catch (error: unknown) {
+    logger.error('Error updating property', error, { tokenId: params.tokenId })
+    const sanitizedError = sanitizeError(error)
+    return createErrorResponse(
+      'Failed to update property',
+      500,
+      sanitizedError,
+      'INTERNAL_ERROR'
     )
   }
 }

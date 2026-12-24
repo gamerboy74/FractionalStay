@@ -1,0 +1,95 @@
+-- Storage Policies for property-images Bucket
+-- ============================================================================
+-- IMPORTANT: These policies CANNOT be created via SQL migrations or SQL Editor
+-- due to permission restrictions on the storage.objects table.
+-- 
+-- They MUST be created via the Supabase Dashboard UI.
+-- See detailed instructions below.
+-- ============================================================================
+-- 
+-- STEP-BY-STEP INSTRUCTIONS (Dashboard UI Method):
+-- ============================================================================
+-- 
+-- 1. Go to Supabase Dashboard > Storage > property-images
+-- 2. Click on the "Policies" tab
+-- 3. Click "New Policy"
+-- 4. For each policy below, fill in the form:
+--
+-- ============================================================================
+-- POLICY 1: Public Read Access
+-- ============================================================================
+-- Policy Name: Public read access for property images
+-- Allowed operation: SELECT
+-- Target roles: Check both "anon" and "authenticated"
+-- USING expression (paste this exactly):
+--   bucket_id = 'property-images'
+--
+-- Click "Review" then "Save policy"
+--
+-- ============================================================================
+-- POLICY 2: Authenticated Upload
+-- ============================================================================
+-- Policy Name: Authenticated upload for property images
+-- Allowed operation: INSERT
+-- Target roles: Check only "authenticated"
+-- WITH CHECK expression (paste this exactly):
+--   bucket_id = 'property-images' AND auth.role() = 'authenticated'
+--
+-- Click "Review" then "Save policy"
+--
+-- ============================================================================
+-- POLICY 3: Authenticated Update
+-- ============================================================================
+-- Policy Name: Authenticated update for property images
+-- Allowed operation: UPDATE
+-- Target roles: Check only "authenticated"
+-- USING expression (paste this exactly):
+--   bucket_id = 'property-images' AND auth.role() = 'authenticated'
+--
+-- Click "Review" then "Save policy"
+--
+-- ============================================================================
+-- POLICY 4: Authenticated Delete
+-- ============================================================================
+-- Policy Name: Authenticated delete for property images
+-- Allowed operation: DELETE
+-- Target roles: Check only "authenticated"
+-- USING expression (paste this exactly):
+--   bucket_id = 'property-images' AND auth.role() = 'authenticated'
+--
+-- Click "Review" then "Save policy"
+--
+-- ============================================================================
+-- VERIFICATION
+-- ============================================================================
+-- After creating all 4 policies, you should see them listed in the Policies tab.
+-- 
+-- ============================================================================
+-- REFERENCE SQL (For Dashboard UI only - do not run this SQL directly)
+-- ============================================================================
+
+-- Policy 1: Public Read
+-- CREATE POLICY "Public read access for property images"
+-- ON storage.objects FOR SELECT
+-- USING (bucket_id = 'property-images');
+
+-- Policy 2: Authenticated Upload
+-- CREATE POLICY "Authenticated upload for property images"
+-- ON storage.objects FOR INSERT
+-- WITH CHECK (bucket_id = 'property-images' AND auth.role() = 'authenticated');
+
+-- Policy 3: Authenticated Update
+-- CREATE POLICY "Authenticated update for property images"
+-- ON storage.objects FOR UPDATE
+-- USING (bucket_id = 'property-images' AND auth.role() = 'authenticated');
+
+-- Policy 4: Authenticated Delete
+-- CREATE POLICY "Authenticated delete for property images"
+-- ON storage.objects FOR DELETE
+-- USING (bucket_id = 'property-images' AND auth.role() = 'authenticated');
+
+-- ============================================================================
+-- This migration file is for reference only
+-- ============================================================================
+SELECT 'Policies must be created via Dashboard UI. See instructions above.' AS note;
+

@@ -1,9 +1,43 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase'
+import { DYNAMIC_ROUTE_CONFIG } from '@/lib/api-utils'
+import { getNoCacheHeaders } from '@/lib/api-utils'
+import { rateLimit } from '@/lib/rate-limit'
+import { logger } from '@/lib/logger'
+import { sanitizeError, createErrorResponse, handleValidationError } from '@/lib/api-errors'
+import { validateWalletAddress } from '@/lib/input-validator'
+
+// Disable Next.js caching - KYC submission is a write operation
+export const dynamic = DYNAMIC_ROUTE_CONFIG.dynamic
+export const revalidate = DYNAMIC_ROUTE_CONFIG.revalidate
+export const fetchCache = DYNAMIC_ROUTE_CONFIG.fetchCache
 
 // Submit KYC documents
 export async function POST(request: NextRequest) {
   try {
+    // Rate limiting
+    const rateLimitResult = await rateLimit(request, { routeType: 'WRITE' })
+    if (!rateLimitResult.success) {
+      return NextResponse.json(
+        {
+          error: 'Too many requests',
+          message: 'Rate limit exceeded. Please try again later.',
+          retryAfter: Math.ceil((rateLimitResult.reset - Date.now()) / 1000),
+        },
+        {
+          status: 429,
+          headers: {
+            'X-RateLimit-Limit': rateLimitResult.limit.toString(),
+            'X-RateLimit-Remaining': rateLimitResult.remaining.toString(),
+            'X-RateLimit-Reset': rateLimitResult.reset.toString(),
+            'Retry-After': Math.ceil(
+              (rateLimitResult.reset - Date.now()) / 1000
+            ).toString(),
+          },
+        }
+      )
+    }
+
     const body = await request.json()
     const {
       wallet_address,
@@ -21,11 +55,18 @@ export async function POST(request: NextRequest) {
       status = 'PENDING'
     } = body
     
-    if (!wallet_address || !full_name || !document_hash) {
-      return NextResponse.json(
-        { error: 'Missing required fields' },
-        { status: 400 }
-      )
+    // Validate required fields
+    const validatedWalletAddress = validateWalletAddress(wallet_address, 'wallet_address')
+    if (validatedWalletAddress instanceof NextResponse) {
+      return validatedWalletAddress
+    }
+    
+    if (!full_name || typeof full_name !== 'string' || full_name.trim().length === 0) {
+      return handleValidationError('full_name is required and must be a non-empty string', 'full_name')
+    }
+    
+    if (!document_hash || typeof document_hash !== 'string' || document_hash.trim().length === 0) {
+      return handleValidationError('document_hash is required and must be a non-empty string', 'document_hash')
     }
 
     // Map id_type to document_type enum
@@ -38,15 +79,12 @@ export async function POST(request: NextRequest) {
 
     const supabase = createClient()
     if (!supabase) {
-      console.error('Supabase not configured')
-      return NextResponse.json(
-        { error: 'Database not configured' },
-        { status: 500 }
-      )
+      logger.error('Supabase not configured')
+      return createErrorResponse('Database not configured', 500, undefined, 'CONFIG_ERROR')
     }
 
     // Check if KYC already exists - check both columns
-    const normalizedAddress = wallet_address.toLowerCase()
+    const normalizedAddress = validatedWalletAddress.toLowerCase()
     const { data: existingKYC } = await (supabase as any)
       .from('kyc_documents')
       .select('id, status, wallet_address, user_wallet')
@@ -79,21 +117,18 @@ export async function POST(request: NextRequest) {
         .single()
 
       if (error) {
-        console.error('Error updating KYC:', error)
-        console.error('Error details:', {
+        logger.error('Error updating KYC', error, {
           message: error.message,
           details: error.details,
           hint: error.hint,
           code: error.code
         })
-        return NextResponse.json(
-          { 
-            error: 'Failed to update KYC',
-            details: error.message,
-            hint: error.hint,
-            code: error.code
-          },
-          { status: 500 }
+        const sanitizedError = sanitizeError(error)
+        return createErrorResponse(
+          'Failed to update KYC',
+          500,
+          sanitizedError,
+          'DATABASE_ERROR'
         )
       }
 
@@ -101,7 +136,7 @@ export async function POST(request: NextRequest) {
       await (supabase as any)
         .from('users')
         .update({ kyc_status: status })
-        .eq('wallet_address', wallet_address.toLowerCase())
+        .eq('wallet_address', validatedWalletAddress.toLowerCase())
 
       return NextResponse.json({
         success: true,
@@ -135,21 +170,18 @@ export async function POST(request: NextRequest) {
       .single()
 
     if (error) {
-      console.error('Error inserting KYC:', error)
-      console.error('Error details:', {
+      logger.error('Error inserting KYC', error, {
         message: error.message,
         details: error.details,
         hint: error.hint,
         code: error.code
       })
-      return NextResponse.json(
-        { 
-          error: 'Failed to save KYC',
-          details: error.message,
-          hint: error.hint,
-          code: error.code
-        },
-        { status: 500 }
+      const sanitizedError = sanitizeError(error)
+      return createErrorResponse(
+        'Failed to save KYC',
+        500,
+        sanitizedError,
+        'DATABASE_ERROR'
       )
     }
 
@@ -157,7 +189,7 @@ export async function POST(request: NextRequest) {
     await (supabase as any)
       .from('users')
       .update({ kyc_status: status })
-      .eq('wallet_address', wallet_address.toLowerCase())
+      .eq('wallet_address', validatedWalletAddress.toLowerCase())
 
     return NextResponse.json({
       success: true,
@@ -166,11 +198,14 @@ export async function POST(request: NextRequest) {
       status: 'PENDING',
       kyc: data
     })
-  } catch (error) {
-    console.error('KYC submission error:', error)
-    return NextResponse.json(
-      { error: 'Failed to submit KYC', details: (error as Error).message },
-      { status: 500 }
+  } catch (error: unknown) {
+    logger.error('KYC submission error', error)
+    const sanitizedError = sanitizeError(error)
+    return createErrorResponse(
+      'Failed to submit KYC',
+      500,
+      sanitizedError,
+      'INTERNAL_ERROR'
     )
   }
 }
@@ -178,13 +213,38 @@ export async function POST(request: NextRequest) {
 // Get KYC status
 export async function GET(request: NextRequest) {
   try {
+    // Rate limiting
+    const rateLimitResult = await rateLimit(request, { routeType: 'READ' })
+    if (!rateLimitResult.success) {
+      return NextResponse.json(
+        {
+          error: 'Too many requests',
+          message: 'Rate limit exceeded. Please try again later.',
+          retryAfter: Math.ceil((rateLimitResult.reset - Date.now()) / 1000),
+        },
+        {
+          status: 429,
+          headers: {
+            'X-RateLimit-Limit': rateLimitResult.limit.toString(),
+            'X-RateLimit-Remaining': rateLimitResult.remaining.toString(),
+            'X-RateLimit-Reset': rateLimitResult.reset.toString(),
+            'Retry-After': Math.ceil(
+              (rateLimitResult.reset - Date.now()) / 1000
+            ).toString(),
+            ...getNoCacheHeaders(),
+          },
+        }
+      )
+    }
+
     const { searchParams } = new URL(request.url)
     const address = searchParams.get('address')
     
-    if (!address) {
+    const validatedAddress = validateWalletAddress(address, 'address')
+    if (validatedAddress instanceof NextResponse) {
       return NextResponse.json(
-        { error: 'Address required' },
-        { status: 400 }
+        validatedAddress,
+        { headers: getNoCacheHeaders() }
       )
     }
 
@@ -192,21 +252,26 @@ export async function GET(request: NextRequest) {
     if (!supabase) {
       return NextResponse.json(
         { error: 'Database not configured' },
-        { status: 500 }
+        { 
+          status: 500,
+          headers: getNoCacheHeaders(),
+        }
       )
     }
 
-    // Fetch from database
+    // Fetch from database - select only needed fields for status check
     const { data, error } = await (supabase as any)
       .from('kyc_documents')
-      .select('*')
-      .eq('user_wallet', address.toLowerCase())
+      .select('id, user_wallet, status, document_hash, submitted_at')
+      .eq('user_wallet', validatedAddress.toLowerCase())
       .single()
 
     if (error || !data) {
       return NextResponse.json({
         exists: false,
         status: 'NOT_SUBMITTED'
+      }, {
+        headers: getNoCacheHeaders(),
       })
     }
 
@@ -214,12 +279,17 @@ export async function GET(request: NextRequest) {
       exists: true,
       status: data.status,
       kyc: data
+    }, {
+      headers: getNoCacheHeaders(),
     })
-  } catch (error) {
-    console.error('KYC fetch error:', error)
-    return NextResponse.json(
-      { error: 'Failed to fetch KYC status' },
-      { status: 500 }
+  } catch (error: unknown) {
+    logger.error('KYC fetch error', error)
+    const sanitizedError = sanitizeError(error)
+    return createErrorResponse(
+      'Failed to fetch KYC status',
+      500,
+      sanitizedError,
+      'INTERNAL_ERROR'
     )
   }
 }

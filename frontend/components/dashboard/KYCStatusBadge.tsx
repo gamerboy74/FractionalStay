@@ -4,6 +4,8 @@ import { useState, useEffect } from 'react'
 import { useAccount } from 'wagmi'
 import { CONTRACTS } from '@/lib/contracts'
 import Link from 'next/link'
+import { AnimatedSection } from '@/components/ui/AnimatedSection'
+import { logger } from '@/lib/logger'
 
 interface SBTData {
   hasSBT: boolean
@@ -30,10 +32,19 @@ export function KYCStatusBadge() {
 
     const fetchSBTData = async () => {
       try {
-        const response = await fetch(`/api/users/${address}`)
+        const response = await fetch(`/api/users/${address}`, {
+          cache: 'no-store',
+        })
         if (response.ok) {
           const data = await response.json()
           const user = data.user
+          
+          // Debug logging
+          logger.debug('KYC Status Badge - User data', {
+            hasSBT: !!user.sbt_token_id,
+            tokenId: user.sbt_token_id,
+            kycStatus: user.kyc_status,
+          })
           
           setSbtData({
             hasSBT: !!user.sbt_token_id,
@@ -45,9 +56,11 @@ export function KYCStatusBadge() {
             userName: user.name || null,
             kycStatus: user.kyc_status || null,
           })
+        } else {
+          logger.error('Failed to fetch user data', { status: response.status, statusText: response.statusText })
         }
       } catch (error) {
-        console.error('Error fetching SBT data:', error)
+        logger.error('Error fetching SBT data', error)
       } finally {
         setIsLoading(false)
       }
@@ -58,67 +71,127 @@ export function KYCStatusBadge() {
 
   if (!isConnected || isLoading) {
     return (
-      <div className="group bg-white rounded-2xl shadow-card p-6 border border-gray-100">
-        <div className="animate-pulse">
-          <div className="h-12 w-12 bg-gray-200 rounded-xl mb-4"></div>
-          <div className="h-8 bg-gray-200 rounded mb-2"></div>
-          <div className="h-4 bg-gray-200 rounded w-2/3"></div>
+      <AnimatedSection animation="slideUp" threshold={0.1} delay={0.3}>
+        <div className="group relative bg-white rounded-3xl shadow-xl transition-all duration-500 p-7 border border-gray-100 overflow-hidden">
+          <div className="absolute top-0 right-0 w-32 h-32 bg-gray-50 rounded-full blur-3xl opacity-50"></div>
+          <div className="relative animate-pulse">
+            <div className="flex items-center justify-between mb-5">
+              <div className="h-4 w-24 bg-gray-200 rounded"></div>
+              <div className="w-14 h-14 bg-gray-200 rounded-2xl"></div>
+            </div>
+            <div className="h-12 bg-gray-200 rounded mb-2"></div>
+            <div className="h-4 bg-gray-200 rounded w-2/3"></div>
+          </div>
         </div>
-      </div>
+      </AnimatedSection>
     )
   }
 
-  // Show Complete KYC card if no SBT
-  if (!sbtData?.hasSBT) {
+  // Show Complete KYC card if no SBT or not APPROVED
+  // Check both SBT token and kyc_status to ensure accurate display
+  const isKYCApproved = sbtData?.kycStatus === 'APPROVED'
+  const hasSBT = sbtData?.hasSBT || (sbtData?.tokenId !== null && sbtData?.tokenId !== undefined)
+  
+  if (!hasSBT && !isKYCApproved) {
     const isPending = sbtData?.kycStatus === 'PENDING'
     
     return (
-      <div className="group relative bg-white rounded-3xl shadow-xl hover:shadow-2xl transition-all duration-500 p-7 border border-gray-100 hover:-translate-y-2 overflow-hidden">
-        <div className="absolute top-0 right-0 w-32 h-32 bg-amber-50 rounded-full blur-3xl opacity-50 group-hover:opacity-100 transition-opacity"></div>
-        <div className="relative">
-          <div className="flex items-center justify-between mb-5">
-            <h3 className="text-xs font-bold text-gray-500 uppercase tracking-wider">
-              {isPending ? 'KYC Pending' : 'Identity Verification'}
-            </h3>
-            <div className="w-14 h-14 bg-gradient-to-br from-amber-500 to-amber-600 rounded-2xl flex items-center justify-center shadow-lg group-hover:scale-110 group-hover:rotate-3 transition-transform duration-300">
-              {isPending ? (
-                <svg className="w-7 h-7 text-white animate-spin" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                </svg>
-              ) : (
-                <svg className="w-7 h-7 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
-                </svg>
-              )}
+      <AnimatedSection animation="slideUp" threshold={0.1} delay={0.3}>
+        <div className={`group relative ${isPending ? 'bg-gradient-to-br from-amber-50 via-white to-amber-50' : 'bg-gradient-to-br from-blue-50 via-white to-blue-50'} rounded-3xl shadow-2xl hover:shadow-3xl transition-all duration-500 p-8 border-2 ${isPending ? 'border-amber-200' : 'border-blue-200'} hover:-translate-y-2 overflow-hidden`}>
+          {/* Animated background gradient */}
+          <div className={`absolute inset-0 ${isPending ? 'bg-gradient-to-br from-amber-100/50 to-amber-50/30' : 'bg-gradient-to-br from-blue-100/50 to-blue-50/30'} opacity-0 group-hover:opacity-100 transition-opacity duration-500`}></div>
+          <div className={`absolute top-0 right-0 w-40 h-40 ${isPending ? 'bg-amber-200' : 'bg-blue-200'} rounded-full blur-3xl opacity-30 group-hover:opacity-50 transition-opacity`}></div>
+          <div className={`absolute bottom-0 left-0 w-32 h-32 ${isPending ? 'bg-amber-100' : 'bg-blue-100'} rounded-full blur-2xl opacity-20 group-hover:opacity-40 transition-opacity`}></div>
+          
+          <div className="relative">
+            <div className="flex items-center justify-between mb-6">
+              <h3 className="text-xs font-bold text-gray-600 uppercase tracking-wider">
+                {isPending ? 'KYC Pending' : 'Action Required'}
+              </h3>
+              <div className={`w-16 h-16 bg-gradient-to-br ${isPending ? 'from-amber-500 to-amber-600' : 'from-blue-500 to-blue-600'} rounded-2xl flex items-center justify-center shadow-xl group-hover:scale-110 group-hover:rotate-6 transition-transform duration-300 ring-4 ${isPending ? 'ring-amber-200' : 'ring-blue-200'} ring-opacity-50`}>
+                {isPending ? (
+                  <svg className="w-8 h-8 text-white animate-spin" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                  </svg>
+                ) : (
+                  <svg className="w-8 h-8 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+                  </svg>
+                )}
+              </div>
+            </div>
+            
+            {isPending ? (
+              <>
+                <div className="text-6xl font-extrabold text-gray-900 mb-3 tracking-tight text-center">⏳</div>
+                <h4 className="text-xl font-bold text-gray-900 mb-2 text-center">KYC Under Review</h4>
+                <p className="text-sm text-gray-600 font-medium flex items-center justify-center gap-1.5 mb-4">
+                  <div className="w-2.5 h-2.5 bg-amber-500 rounded-full animate-pulse shadow-lg shadow-amber-500/50"></div>
+                  <span>Your verification is being processed</span>
+                </p>
+                <p className="text-xs text-gray-500 text-center">We'll notify you once your KYC is approved</p>
+              </>
+            ) : (
+              <>
+                <div className="text-6xl font-extrabold text-gray-900 mb-4 tracking-tight text-center">🔒</div>
+                <h4 className="text-2xl font-bold text-gray-900 mb-3 text-center">Complete KYC Verification</h4>
+                <p className="text-sm text-gray-600 font-medium mb-6 text-center leading-relaxed">
+                  Verify your identity to start investing in properties and unlock all platform features
+                </p>
+                <Link 
+                  href="/kyc"
+                  className="group relative inline-flex items-center justify-center gap-3 w-full px-8 py-5 bg-gradient-to-r from-blue-600 via-blue-500 to-blue-600 text-white rounded-xl font-bold text-lg shadow-xl hover:shadow-2xl hover:scale-105 active:scale-100 transition-all duration-300 overflow-hidden"
+                >
+                  <span className="relative z-10 flex items-center gap-3">
+                    <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                    </svg>
+                    Start KYC Verification
+                  </span>
+                  <div className="absolute inset-0 bg-gradient-to-r from-blue-700 via-blue-600 to-blue-700 opacity-0 group-hover:opacity-100 transition-opacity"></div>
+                  {/* Shine effect */}
+                  <div className="absolute inset-0 -translate-x-full group-hover:translate-x-full transition-transform duration-1000 bg-gradient-to-r from-transparent via-white/20 to-transparent"></div>
+                </Link>
+                <p className="text-xs text-gray-500 text-center mt-4">
+                  ⚡ Quick & Secure • Takes only 2-3 minutes
+                </p>
+              </>
+            )}
+          </div>
+        </div>
+      </AnimatedSection>
+    )
+  }
+  
+  // If we have SBT or approved status, show the verified badge
+  if (!hasSBT || !sbtData?.tokenId) {
+    // Edge case: KYC approved but SBT not yet minted - show pending
+    if (isKYCApproved) {
+      return (
+        <AnimatedSection animation="slideUp" threshold={0.1} delay={0.3}>
+          <div className="group relative bg-white rounded-3xl shadow-xl hover:shadow-2xl transition-all duration-500 p-7 border border-gray-100 hover:-translate-y-2 overflow-hidden">
+            <div className="absolute top-0 right-0 w-32 h-32 bg-green-50 rounded-full blur-3xl opacity-50 group-hover:opacity-100 transition-opacity"></div>
+            
+            <div className="relative">
+              <div className="flex items-center justify-between mb-5">
+                <h3 className="text-xs font-bold text-gray-500 uppercase tracking-wider">KYC Approved</h3>
+                <div className="w-14 h-14 bg-gradient-to-br from-green-500 to-green-600 rounded-2xl flex items-center justify-center shadow-lg group-hover:scale-110 group-hover:rotate-3 transition-transform duration-300">
+                  <svg className="w-7 h-7 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+                  </svg>
+                </div>
+              </div>
+              
+              <div className="text-5xl font-extrabold text-gray-900 mb-2 tracking-tight">✓</div>
+              <p className="text-sm text-gray-600 font-medium flex items-center gap-1.5">
+                <div className="w-2 h-2 bg-green-500 rounded-full animate-pulse"></div>
+                <span>SBT minting in progress...</span>
+              </p>
             </div>
           </div>
-          
-          {isPending ? (
-            <>
-              <div className="text-5xl font-extrabold text-gray-900 mb-2 tracking-tight">⏳</div>
-              <p className="text-sm text-gray-600 font-medium flex items-center gap-1.5">
-                <div className="w-2 h-2 bg-amber-500 rounded-full animate-pulse"></div>
-                <span>KYC under review</span>
-              </p>
-            </>
-          ) : (
-            <>
-              <div className="text-5xl font-extrabold text-gray-900 mb-2 tracking-tight">🔒</div>
-              <p className="text-sm text-gray-600 font-medium mb-4">Complete KYC to invest</p>
-              <Link 
-                href="/kyc"
-                className="inline-flex items-center gap-2 text-sm font-bold text-amber-600 hover:text-amber-700 transition-colors"
-              >
-                <span>Start Verification</span>
-                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 7l5 5m0 0l-5 5m5-5H6" />
-                </svg>
-              </Link>
-            </>
-          )}
-        </div>
-      </div>
-    )
+        </AnimatedSection>
+      )
+    }
   }
 
   const arbiscanUrl = `https://sepolia.arbiscan.io/token/${CONTRACTS.IdentitySBT}?a=${sbtData.tokenId}`
@@ -127,47 +200,48 @@ export function KYCStatusBadge() {
     : null
   const badgeImageUrl = 'https://gateway.pinata.cloud/ipfs/QmbbBCcJWZsSG9aYBoKjgzqExHMeVriuywFwaKnWrojcpK'
 
-  // Show SBT Badge Card with actual image - Matching stat card style
+  // Show Enhanced SBT Badge Card - Matching stat card height exactly
   return (
     <>
-      <div 
-        onClick={() => setShowModal(true)}
-        className="group relative bg-white rounded-3xl shadow-xl hover:shadow-2xl transition-all duration-500 p-7 border border-gray-100 hover:-translate-y-2 overflow-hidden cursor-pointer"
-      >
-        <div className="absolute top-0 right-0 w-32 h-32 bg-purple-50 rounded-full blur-3xl opacity-50 group-hover:opacity-100 transition-opacity"></div>
-        
-        <div className="relative">
-          <div className="flex items-center justify-between mb-5">
-            <div className="flex items-center gap-2">
-              <div className="w-2 h-2 bg-emerald-500 rounded-full animate-pulse"></div>
-              <h3 className="text-xs font-bold text-gray-500 uppercase tracking-wider">KYC Status</h3>
+      <AnimatedSection animation="slideUp" threshold={0.1} delay={0.3}>
+        <div 
+          onClick={() => setShowModal(true)}
+          className="group relative bg-gradient-to-br from-purple-50 via-white to-purple-50/30 rounded-3xl shadow-xl hover:shadow-2xl transition-all duration-500 p-7 border border-purple-200/50 hover:border-purple-300 hover:-translate-y-2 overflow-hidden cursor-pointer"
+        >
+          {/* Animated Background Elements */}
+          <div className="absolute top-0 right-0 w-32 h-32 bg-purple-50 rounded-full blur-3xl opacity-50 group-hover:opacity-100 transition-opacity"></div>
+          
+          <div className="relative">
+            <div className="flex items-center justify-between mb-5">
+              <h3 className="text-xs font-bold text-gray-500 uppercase tracking-wider">
+                KYC Status
+              </h3>
+              <div className="relative">
+                <div className="w-14 h-14 bg-gradient-to-br from-purple-500 to-purple-600 rounded-2xl flex items-center justify-center shadow-lg group-hover:scale-110 group-hover:rotate-3 transition-transform duration-300">
+                  <svg className="w-7 h-7 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
+                  </svg>
+                </div>
+                <div className="absolute -top-1 -right-1 w-5 h-5 bg-emerald-500 rounded-full flex items-center justify-center shadow-lg border-2 border-white">
+                  <svg className="w-2.5 h-2.5 text-white" fill="currentColor" viewBox="0 0 20 20">
+                    <path fillRule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clipRule="evenodd" />
+                  </svg>
+                </div>
+              </div>
             </div>
-            <div className="w-14 h-14 bg-gradient-to-br from-purple-500 to-purple-600 rounded-2xl flex items-center justify-center shadow-lg group-hover:scale-110 group-hover:rotate-3 transition-transform duration-300">
-              <svg className="w-7 h-7 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
+            
+            <div className="text-5xl font-extrabold bg-gradient-to-r from-purple-600 via-purple-500 to-purple-600 bg-clip-text text-transparent mb-2 tracking-tight">
+              Verified
+            </div>
+            <p className="text-sm text-gray-600 font-medium flex items-center gap-1.5">
+              <svg className="w-4 h-4 text-emerald-500" fill="currentColor" viewBox="0 0 20 20">
+                <path fillRule="evenodd" d="M6.267 3.455a3.066 3.066 0 001.745-.723 3.066 3.066 0 013.976 0 3.066 3.066 0 001.745.723 3.066 3.066 0 012.812 2.812c.051.643.304 1.254.723 1.745a3.066 3.066 0 010 3.976 3.066 3.066 0 00-.723 1.745 3.066 3.066 0 01-2.812 2.812 3.066 3.066 0 00-1.745.723 3.066 3.066 0 01-3.976 0 3.066 3.066 0 00-1.745-.723 3.066 3.066 0 01-2.812-2.812 3.066 3.066 0 00-.723-1.745 3.066 3.066 0 010-3.976 3.066 3.066 0 00.723-1.745 3.066 3.066 0 012.812-2.812zm7.44 5.252a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clipRule="evenodd" />
               </svg>
-            </div>
-          </div>
-          
-          <div className="text-5xl font-extrabold text-gray-900 mb-2 tracking-tight">✓</div>
-          <p className="text-sm text-gray-600 font-medium flex items-center gap-1.5 mb-3">
-            <svg className="w-4 h-4 text-purple-500" fill="currentColor" viewBox="0 0 20 20">
-              <path fillRule="evenodd" d="M6.267 3.455a3.066 3.066 0 001.745-.723 3.066 3.066 0 013.976 0 3.066 3.066 0 001.745.723 3.066 3.066 0 012.812 2.812c.051.643.304 1.254.723 1.745a3.066 3.066 0 010 3.976 3.066 3.066 0 00-.723 1.745 3.066 3.066 0 01-2.812 2.812 3.066 3.066 0 00-1.745.723 3.066 3.066 0 01-3.976 0 3.066 3.066 0 00-1.745-.723 3.066 3.066 0 01-2.812-2.812 3.066 3.066 0 00-.723-1.745 3.066 3.066 0 010-3.976 3.066 3.066 0 00.723-1.745 3.066 3.066 0 012.812-2.812zm7.44 5.252a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clipRule="evenodd" />
-            </svg>
-            <span className="text-emerald-600 font-bold">Verified Identity</span>
-          </p>
-          <p className="text-xs text-gray-500 mb-4">Click to view SBT details</p>
-          
-          <div className="flex items-center gap-2">
-            <div className="px-3 py-1.5 bg-purple-50 rounded-lg border border-purple-100 flex items-center gap-1.5">
-              <span className="text-xs font-bold text-purple-700">Token #{sbtData.tokenId}</span>
-            </div>
-            <div className="px-3 py-1.5 bg-gray-50 rounded-lg border border-gray-100">
-              <span className="text-xs font-bold text-gray-600">Soulbound</span>
-            </div>
+              <span>KYC Complete • Token #{sbtData.tokenId}</span>
+            </p>
           </div>
         </div>
-      </div>
+      </AnimatedSection>
 
       {/* Modal - Opens on Click */}
       {showModal && (
@@ -226,6 +300,8 @@ export function KYCStatusBadge() {
                       src={badgeImageUrl} 
                       alt="FractionalStay Identity Badge"
                       className="w-full h-auto rounded-xl shadow-2xl"
+                      loading="lazy"
+                      decoding="async"
                     />
                     <div className="absolute -top-3 -right-3 w-12 h-12 bg-gradient-to-br from-green-400 to-green-600 rounded-full flex items-center justify-center shadow-lg border-4 border-white">
                       <svg className="w-6 h-6 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">

@@ -2,7 +2,9 @@
 
 import React from 'react'
 import { useAccount, useReadContract, useWriteContract, useWaitForTransactionReceipt } from 'wagmi'
+import { useQueryClient } from '@tanstack/react-query'
 import { CONTRACTS, REVENUE_SPLITTER_ABI } from '@/lib/contracts'
+import { queryKeys } from '@/lib/queryClient'
 import { useToast } from '@/contexts/ToastContext'
 import { logger } from '@/lib/logger'
 
@@ -12,6 +14,7 @@ interface ClaimRewardsProps {
 
 export function ClaimRewards({ tokenId }: ClaimRewardsProps) {
   const { address } = useAccount()
+  const queryClient = useQueryClient()
   const { addToast } = useToast()
   const { writeContract, data: hash, isPending } = useWriteContract()
   const { isLoading: isConfirming, isSuccess } = useWaitForTransactionReceipt({ hash })
@@ -26,13 +29,18 @@ export function ClaimRewards({ tokenId }: ClaimRewardsProps) {
     },
   })
 
-  // Show success toast when claim completes
+  // Show success toast when claim completes and invalidate queries
   React.useEffect(() => {
     if (isSuccess && claimableAmount) {
       const claimable = Number(claimableAmount) / 1e6
       addToast('success', `Successfully claimed $${claimable.toFixed(2)} USDC rewards!`)
+      // Invalidate portfolio to refresh total_rewards_claimed and claimable amounts
+      if (address) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.portfolio(address) })
+        queryClient.invalidateQueries({ queryKey: queryKeys.portfolioStats(address, tokenId) })
+      }
     }
-  }, [isSuccess, claimableAmount, addToast])
+  }, [isSuccess, claimableAmount, addToast, address, queryClient, tokenId])
 
   const handleClaim = async () => {
     if (!address) return

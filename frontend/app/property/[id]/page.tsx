@@ -1,17 +1,24 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useMemo } from "react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
-import { useReadContract, useAccount } from "wagmi";
-import { CONTRACTS, PROPERTY_SHARE_1155_ABI } from "@/lib/contracts";
+import { useAccount } from "wagmi";
 import { BuySharesForm } from "@/components/BuySharesForm";
 import { ClaimRewards } from "@/components/ClaimRewards";
 import { MainLayout } from "@/components/layouts/MainLayout";
 import { InvestmentDialog } from "@/components/InvestmentDialog";
-import { getImageUrl } from "@/lib/image-utils";
+import { extractPropertyImages } from "@/lib/property-images";
 import { useAuth } from "@/contexts/AuthContext";
 import Link from "next/link";
 import Image from "next/image";
+import { usePropertyData } from "@/hooks/api/useProperty";
+import { useMarketplaceListings, MarketplaceListingsResponse } from "@/hooks/api/useMarketplaceListings";
+import { usePortfolioStats } from "@/hooks/api/usePortfolioStats";
+import { useQueryClient } from "@tanstack/react-query";
+import { queryKeys } from "@/lib/queryClient";
+import { logger } from "@/lib/logger";
+import { useUserRole } from "@/hooks/useUserRole";
+import { usePropertyBlockchainData } from "@/hooks/contracts/usePropertyBlockchainData";
 import {
   ArrowLeft,
   MapPin,
@@ -53,107 +60,191 @@ export default function PropertyPage() {
   const searchParams = useSearchParams();
   const tokenId = Number(params.id);
   const { isSeller } = useAuth();
-  const { address } = useAccount();
+  const { address, isConnected } = useAccount();
+  const { isRegistered, isLoading: isLoadingUser } = useUserRole();
+  const queryClient = useQueryClient();
   const isMarketplaceView = searchParams?.get("source") === "marketplace";
-  const [property, setProperty] = useState<PropertyData | null>(null);
-  const [marketplaceListings, setMarketplaceListings] = useState<any[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [activeImageIndex, setActiveImageIndex] = useState(0);
   const [showInvestmentDialog, setShowInvestmentDialog] = useState(false);
   const [showImageGallery, setShowImageGallery] = useState(false);
-  const [portfolioStats, setPortfolioStats] = useState<{
-    shares_owned: number;
-    total_invested: number;
-  } | null>(null);
+  const [loadedImages, setLoadedImages] = useState<Set<string>>(new Set());
 
-  // Fetch user portfolio stats from Supabase
-  useEffect(() => {
-    const fetchPortfolioStats = async () => {
-      if (!address || !tokenId) return;
-      try {
-        const res = await fetch(`/api/portfolio/${address}/${tokenId}`);
-        if (res.ok) {
-          const data = await res.json();
-          setPortfolioStats({
-            shares_owned: data.shares_owned || 0,
-            total_invested: parseFloat(data.total_invested || "0"),
-          });
-        } else {
-          setPortfolioStats(null);
-        }
-      } catch {
-        setPortfolioStats(null);
-      }
-    };
-    fetchPortfolioStats();
-  }, [address, tokenId, showInvestmentDialog]);
+  // Handler for invest button click with registration check
+  const handleInvestClick = () => {
+    // Check if user is connected
+    if (!isConnected) {
+      logger.info("User not connected, redirecting to register");
+      router.push("/register");
+      return;
+    }
 
-  // Fetch property from database
-  useEffect(() => {
-    const fetchProperty = async () => {
-      try {
-        setIsLoading(true);
-        const response = await fetch(`/api/property/${tokenId}`);
+    // Check if user is registered (wait for loading to complete)
+    if (!isLoadingUser && !isRegistered) {
+      logger.info("User not registered, redirecting to register", { address });
+      router.push("/register");
+      return;
+    }
 
-        if (!response.ok) {
-          throw new Error("Property not found");
-        }
+    // If still loading, wait a bit
+    if (isLoadingUser) {
+      logger.debug("Waiting for user registration check...");
+      return;
+    }
 
-        const data = await response.json();
-        setProperty(data.property);
-      } catch (err: any) {
-        setError(err.message);
-      } finally {
-        setIsLoading(false);
-      }
-    };
+    setShowInvestmentDialog(true);
+  };
 
-    fetchProperty();
-  }, [tokenId]);
+  // Use React Query hooks for data fetching
+  const {
+    data: propertyData,
+    isLoading: isLoadingProperty,
+    error: propertyError,
+    refetch: refetchProperty,
+  } = usePropertyData(tokenId);
+  const { data: listingsData, refetch: refetchListings } =
+    useMarketplaceListings();
+  const { data: portfolioStats, refetch: refetchPortfolioStats } =
+    usePortfolioStats(address, tokenId);
 
-  // Fetch marketplace listings for this property
-  useEffect(() => {
-    const fetchMarketplaceListings = async () => {
-      try {
-        const response = await fetch("/api/marketplace/listings");
-        if (response.ok) {
-          const data = await response.json();
-          // Filter listings for this property only
-          const propertyListings = data.listings.filter(
-            (listing: any) => listing.tokenId === tokenId
-          );
-          setMarketplaceListings(propertyListings);
-        }
-      } catch (error) {
-        console.error("Error fetching marketplace listings:", error);
-      }
-    };
+  // Extract data from React Query responses
+  const property = useMemo(
+    () => propertyData?.property || null,
+    [propertyData?.property]
+  );
+  const marketplaceListings = useMemo(() => {
+    if (!listingsData?.pages) return [];
+    const allListings = listingsData.pages.flatMap((page) => (page as MarketplaceListingsResponse).listings || []);
+    return allListings.filter(
+      (listing: any) => listing.tokenId === tokenId
+    );
+  }, [listingsData?.pages, tokenId]);
 
-    fetchMarketplaceListings();
-  }, [tokenId]);
+  const isLoading = isLoadingProperty;
+  const error = propertyError
+    ? propertyError instanceof Error
+      ? propertyError.message
+      : "Property not found"
+    : null;
 
-  // Fetch blockchain data for totalSupply
-  const { data: totalSupply } = useReadContract({
-    address: CONTRACTS.PropertyShare1155,
-    abi: PROPERTY_SHARE_1155_ABI,
-    functionName: "totalSupply",
-    args: [BigInt(tokenId)],
-  });
+  // Invalidate property data when wallet connects to ensure fresh images
+  React.useEffect(() => {
+    if (isConnected && tokenId) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.property(tokenId) });
+    }
+  }, [isConnected, tokenId, queryClient]);
 
-  // Fetch user's balance for this property
-  const { data: userBalance } = useReadContract({
-    address: CONTRACTS.PropertyShare1155,
-    abi: PROPERTY_SHARE_1155_ABI,
-    functionName: "balanceOf",
-    args: address ? [address, BigInt(tokenId)] : undefined,
-    query: {
-      enabled: !!address,
-    },
-  });
+  // Invalidate blockchain data when wallet connects/disconnects or address changes
+  React.useEffect(() => {
+    if (tokenId) {
+      queryClient.invalidateQueries({ 
+        queryKey: ['propertyBlockchain', tokenId] 
+      });
+    }
+  }, [isConnected, address, tokenId, queryClient]);
 
-  const userSharesOwned = userBalance ? Number(userBalance as bigint) : 0;
+  // Invalidate portfolio stats when investment dialog closes
+  React.useEffect(() => {
+    if (!showInvestmentDialog && address && tokenId) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.portfolioStats(address, tokenId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.portfolio(address) });
+    }
+  }, [showInvestmentDialog, address, tokenId, queryClient]);
+
+  // Fetch blockchain data (totalSupply + balanceOf) in a single multicall
+  const { totalSupply, userBalance, isLoading: isLoadingBlockchain, error: blockchainError } = usePropertyBlockchainData(tokenId);
+
+  const userSharesOwned = userBalance ? Number(userBalance) : 0;
   const isOwner = userSharesOwned > 0;
+
+  // Prioritize contract data (userSharesOwned) over portfolioStats - contract is source of truth
+  // This ensures "You Own This Property" section always shows real-time blockchain data
+  const displaySharesOwned = userSharesOwned > 0 ? userSharesOwned : (portfolioStats?.shares_owned ?? 0);
+
+  // Debug logging for blockchain data
+  React.useEffect(() => {
+    if (address && tokenId) {
+      logger.debug('Property page blockchain data', {
+        tokenId,
+        address,
+        userBalance: userBalance?.toString(),
+        userSharesOwned,
+        portfolioStatsShares: portfolioStats?.shares_owned,
+        displaySharesOwned,
+        isOwner,
+        isLoadingBlockchain,
+        blockchainError: blockchainError?.message,
+      })
+    }
+  }, [address, tokenId, userBalance, userSharesOwned, portfolioStats?.shares_owned, displaySharesOwned, isOwner, isLoadingBlockchain, blockchainError])
+
+  // Get property images using helper function (handles titleImage + interiorImages structure)
+  // Must be called before conditional returns to follow Rules of Hooks
+  const { titleImage, interiorImages, allImages } = useMemo(() => {
+    if (!property) {
+      return {
+        titleImage: null,
+        interiorImages: [],
+        allImages: [],
+      };
+    }
+    
+    // Use helper function to extract images (handles both new and legacy formats)
+    const imageData = extractPropertyImages(property);
+    
+    // Ensure we have at least one image for display
+    if (imageData.allImages.length === 0) {
+      const fallback = "https://images.unsplash.com/photo-1600596542815-ffad4c1539a9?w=1200&h=800&fit=crop";
+      return {
+        titleImage: fallback,
+        interiorImages: [],
+        allImages: [fallback],
+      };
+    }
+    
+    return imageData;
+  }, [property]);
+
+  // For display: show title image first, then interiors
+  const images = useMemo(() => {
+    if (titleImage) {
+      return [titleImage, ...interiorImages];
+    }
+    return allImages.length > 0 ? allImages : ["https://images.unsplash.com/photo-1600596542815-ffad4c1539a9?w=1200&h=800&fit=crop"];
+  }, [titleImage, interiorImages, allImages]);
+
+  // Preload adjacent images for smoother navigation
+  React.useEffect(() => {
+    if (images.length === 0) return;
+
+    const preloadImages = [images[activeImageIndex]];
+
+    // Preload next image
+    if (activeImageIndex < images.length - 1) {
+      preloadImages.push(images[activeImageIndex + 1]);
+    } else if (images.length > 1) {
+      preloadImages.push(images[0]);
+    }
+
+    // Preload previous image
+    if (activeImageIndex > 0) {
+      preloadImages.push(images[activeImageIndex - 1]);
+    } else if (images.length > 1) {
+      preloadImages.push(images[images.length - 1]);
+    }
+
+    preloadImages.forEach((imgSrc) => {
+      if (!loadedImages.has(imgSrc)) {
+        const img = new window.Image();
+        img.src = imgSrc;
+        img.onload = () => {
+          setLoadedImages((prev) => new Set([...prev, imgSrc]));
+        };
+        img.onerror = () => {
+          setLoadedImages((prev) => new Set([...prev, imgSrc]));
+        };
+      }
+    });
+  }, [activeImageIndex, images, loadedImages]);
 
   if (isLoading) {
     return (
@@ -230,26 +321,32 @@ export default function PropertyPage() {
   let sharesSold = 0;
   if (detectedScale > 1n) {
     sharesSold = Number(totalSupplyRaw / detectedScale);
-    console.debug("[PropertyPage] Normalized totalSupply", {
+    logger.debug("Normalized totalSupply", {
       totalSupplyRaw: totalSupplyRaw.toString(),
       detectedScale: detectedScale.toString(),
       sharesSold,
       totalShares: property.total_shares,
+      tokenId: property.token_id,
     });
   } else {
     // No scale detected; use raw (but cap to Number safely)
     sharesSold = Number(totalSupplyRaw);
-    console.debug("[PropertyPage] totalSupply raw used (no scale detected)", {
+    logger.debug("totalSupply raw used (no scale detected)", {
       totalSupplyRaw: totalSupplyRaw.toString(),
       totalShares: property.total_shares,
+      tokenId: property.token_id,
     });
   }
 
   // Safeguard: sharesSold should not exceed total_shares
   if (sharesSold > property.total_shares) {
-    console.warn(
-      "[PropertyPage] sharesSold exceeds property.total_shares; capping to total_shares",
-      { sharesSold, totalShares: property.total_shares }
+    logger.warn(
+      "sharesSold exceeds property.total_shares; capping to total_shares",
+      {
+        sharesSold,
+        totalShares: property.total_shares,
+        tokenId: property.token_id,
+      }
     );
     sharesSold = property.total_shares;
   }
@@ -258,21 +355,6 @@ export default function PropertyPage() {
   const fundingProgress =
     property.total_shares > 0 ? (sharesSold / property.total_shares) * 100 : 0;
   // -------------------------------------------------------------------------------
-
-  // Get property images with fallback
-  const images =
-    property.images && property.images.length > 0
-      ? property.images
-          .map((img) => getImageUrl(img))
-          .filter((url): url is string => url !== null && url !== "")
-      : [];
-
-  // Add fallback images if needed
-  if (images.length === 0) {
-    images.push(
-      "https://images.unsplash.com/photo-1600596542815-ffad4c1539a9?w=1200&h=800&fit=crop"
-    );
-  }
 
   const amenities =
     property.amenities && property.amenities.length > 0
@@ -385,11 +467,53 @@ export default function PropertyPage() {
             {/* Main Image */}
             <div className="relative w-full h-full flex items-center justify-center p-16">
               <div className="relative w-full h-full max-w-7xl">
+                {/* Loading placeholder */}
+                {!loadedImages.has(images[activeImageIndex]) && (
+                  <div className="absolute inset-0 bg-gradient-to-br from-gray-200 via-gray-100 to-gray-200 animate-pulse flex items-center justify-center">
+                    <div className="text-gray-400">
+                      <svg
+                        className="w-12 h-12 animate-spin"
+                        fill="none"
+                        viewBox="0 0 24 24"
+                      >
+                        <circle
+                          className="opacity-25"
+                          cx="12"
+                          cy="12"
+                          r="10"
+                          stroke="currentColor"
+                          strokeWidth="4"
+                        ></circle>
+                        <path
+                          className="opacity-75"
+                          fill="currentColor"
+                          d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+                        ></path>
+                      </svg>
+                    </div>
+                  </div>
+                )}
                 <Image
+                  key={`gallery-main-${images[activeImageIndex]}-${activeImageIndex}`}
                   src={images[activeImageIndex]}
                   alt={`${property.name} - Image ${activeImageIndex + 1}`}
                   fill
-                  className="object-contain"
+                  className={`object-contain transition-opacity duration-500 ${
+                    loadedImages.has(images[activeImageIndex])
+                      ? "opacity-100"
+                      : "opacity-0"
+                  }`}
+                  unoptimized
+                  onLoad={() => {
+                    setLoadedImages(
+                      (prev) => new Set([...prev, images[activeImageIndex]])
+                    );
+                  }}
+                  onError={() => {
+                    setLoadedImages(
+                      (prev) => new Set([...prev, images[activeImageIndex]])
+                    );
+                  }}
                 />
               </div>
 
@@ -456,7 +580,7 @@ export default function PropertyPage() {
               <div className="flex gap-3 justify-center overflow-x-auto pb-2">
                 {images.map((img, idx) => (
                   <div
-                    key={idx}
+                    key={`gallery-thumb-${img}-${idx}`}
                     onClick={() => setActiveImageIndex(idx)}
                     className={`relative h-20 w-28 flex-shrink-0 rounded-lg overflow-hidden cursor-pointer transition ${
                       activeImageIndex === idx
@@ -464,11 +588,24 @@ export default function PropertyPage() {
                         : "ring-2 ring-white/30 hover:ring-white/60 opacity-70 hover:opacity-100"
                     }`}
                   >
+                    {!loadedImages.has(img) && (
+                      <div className="absolute inset-0 bg-gray-200 animate-pulse"></div>
+                    )}
                     <Image
+                      key={`gallery-thumb-img-${img}-${idx}`}
                       src={img}
                       alt={`Thumbnail ${idx + 1}`}
                       fill
-                      className="object-cover"
+                      className={`object-cover transition-opacity duration-300 ${
+                        loadedImages.has(img) ? "opacity-100" : "opacity-0"
+                      }`}
+                      unoptimized
+                      onLoad={() => {
+                        setLoadedImages((prev) => new Set([...prev, img]));
+                      }}
+                      onError={() => {
+                        setLoadedImages((prev) => new Set([...prev, img]));
+                      }}
                     />
                   </div>
                 ))}
@@ -498,11 +635,54 @@ export default function PropertyPage() {
                   className="relative h-[500px] group cursor-pointer"
                   onClick={() => setShowImageGallery(true)}
                 >
+                  {/* Loading placeholder */}
+                  {!loadedImages.has(images[activeImageIndex]) && (
+                    <div className="absolute inset-0 bg-gradient-to-br from-gray-200 via-gray-100 to-gray-200 animate-pulse flex items-center justify-center">
+                      <div className="text-gray-400">
+                        <svg
+                          className="w-12 h-12 animate-spin"
+                          fill="none"
+                          viewBox="0 0 24 24"
+                        >
+                          <circle
+                            className="opacity-25"
+                            cx="12"
+                            cy="12"
+                            r="10"
+                            stroke="currentColor"
+                            strokeWidth="4"
+                          ></circle>
+                          <path
+                            className="opacity-75"
+                            fill="currentColor"
+                            d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+                          ></path>
+                        </svg>
+                      </div>
+                    </div>
+                  )}
                   <Image
+                    key={`main-${images[activeImageIndex]}-${activeImageIndex}`}
                     src={images[activeImageIndex]}
                     alt={property.name}
                     fill
-                    className="object-cover group-hover:scale-105 transition-transform duration-500"
+                    className={`object-cover group-hover:scale-105 transition-all duration-500 ${
+                      loadedImages.has(images[activeImageIndex])
+                        ? "opacity-100"
+                        : "opacity-0"
+                    }`}
+                    unoptimized
+                    onLoad={() => {
+                      setLoadedImages(
+                        (prev) => new Set([...prev, images[activeImageIndex]])
+                      );
+                    }}
+                    onError={() => {
+                      // Mark as loaded even on error to hide placeholder
+                      setLoadedImages(
+                        (prev) => new Set([...prev, images[activeImageIndex]])
+                      );
+                    }}
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-black/40 via-transparent to-transparent"></div>
 
@@ -606,7 +786,7 @@ export default function PropertyPage() {
                 <div className="grid grid-cols-4 gap-3 p-4 bg-gray-50">
                   {images.slice(0, 4).map((img, idx) => (
                     <div
-                      key={idx}
+                      key={`main-thumb-${img}-${idx}`}
                       onClick={() => setActiveImageIndex(idx)}
                       className={`relative h-24 rounded-xl overflow-hidden cursor-pointer transition ${
                         activeImageIndex === idx
@@ -614,11 +794,24 @@ export default function PropertyPage() {
                           : "hover:ring-2 hover:ring-primary-300"
                       }`}
                     >
+                      {!loadedImages.has(img) && (
+                        <div className="absolute inset-0 bg-gray-200 animate-pulse"></div>
+                      )}
                       <Image
+                        key={`main-thumb-img-${img}-${idx}`}
                         src={img}
                         alt={`View ${idx + 1}`}
                         fill
-                        className="object-cover"
+                        className={`object-cover transition-opacity duration-300 ${
+                          loadedImages.has(img) ? "opacity-100" : "opacity-0"
+                        }`}
+                        unoptimized
+                        onLoad={() => {
+                          setLoadedImages((prev) => new Set([...prev, img]));
+                        }}
+                        onError={() => {
+                          setLoadedImages((prev) => new Set([...prev, img]));
+                        }}
                       />
                       {idx === 3 && images.length > 4 && (
                         <div className="absolute inset-0 bg-black/60 flex items-center justify-center text-white font-bold">
@@ -658,8 +851,7 @@ export default function PropertyPage() {
                             <div className="text-base text-gray-700 font-medium">
                               You hold{" "}
                               <span className="font-bold text-purple-600">
-                                {portfolioStats?.shares_owned ??
-                                  userSharesOwned}
+                                {displaySharesOwned}
                               </span>{" "}
                               shares of this premium investment
                             </div>
@@ -667,7 +859,7 @@ export default function PropertyPage() {
                         </div>
                         <div className="hidden lg:block text-right bg-white/80 backdrop-blur-sm rounded-2xl p-4 shadow-md">
                           <div className="text-5xl font-black bg-gradient-to-r from-purple-600 to-web3-600 bg-clip-text text-transparent">
-                            {portfolioStats?.shares_owned ?? userSharesOwned}
+                            {displaySharesOwned}
                           </div>
                           <div className="text-xs text-gray-600 font-bold uppercase tracking-wider mt-1">
                             SHARES
@@ -681,10 +873,7 @@ export default function PropertyPage() {
                           </div>
                           <div className="font-extrabold text-gray-900 text-2xl">
                             $
-                            {(
-                              (portfolioStats?.shares_owned ??
-                                userSharesOwned) * pricePerShare
-                            ).toFixed(2)}
+                            {(displaySharesOwned * pricePerShare).toFixed(2)}
                           </div>
                         </div>
                         <div className="text-center p-5 bg-white/90 backdrop-blur-sm rounded-2xl border-2 border-purple-100 shadow-md hover:shadow-lg transition-shadow">
@@ -692,12 +881,7 @@ export default function PropertyPage() {
                             Ownership %
                           </div>
                           <div className="font-extrabold text-purple-600 text-2xl">
-                            {(
-                              ((portfolioStats?.shares_owned ??
-                                userSharesOwned) /
-                                property.total_shares) *
-                              100
-                            ).toFixed(2)}
+                            {((displaySharesOwned / property.total_shares) * 100).toFixed(2)}
                             %
                           </div>
                         </div>
@@ -707,12 +891,7 @@ export default function PropertyPage() {
                           </div>
                           <div className="font-extrabold text-emerald-600 text-2xl">
                             $
-                            {(
-                              (portfolioStats?.shares_owned ??
-                                userSharesOwned) *
-                              pricePerShare *
-                              1.05
-                            ).toFixed(2)}
+                            {(portfolioStats?.total_invested ?? 0).toFixed(2)}
                           </div>
                         </div>
                       </div>
@@ -794,7 +973,7 @@ export default function PropertyPage() {
                       Total Shares
                     </div>
                     <div className="text-xl font-bold text-gray-900">
-                      {property.total_shares.toLocaleString()}
+                      {(property.total_shares || 0).toLocaleString()}
                     </div>
                   </div>
                   <div>
@@ -952,7 +1131,7 @@ export default function PropertyPage() {
                           Monthly Revenue (Est.)
                         </span>
                         <span className="font-bold text-gray-900">
-                          ${monthlyRevenue.toLocaleString()}
+                          ${(monthlyRevenue || 0).toLocaleString()}
                         </span>
                       </div>
                       <div className="flex justify-between items-center">
@@ -1068,10 +1247,7 @@ export default function PropertyPage() {
                             <p className="text-xs text-gray-600 mt-1">
                               Own{" "}
                               {(
-                                ((portfolioStats?.shares_owned ??
-                                  userSharesOwned) /
-                                  property.total_shares) *
-                                100
+                                (displaySharesOwned / property.total_shares) * 100
                               ).toFixed(2)}
                               % of this premium real estate asset
                             </p>
@@ -1105,7 +1281,7 @@ export default function PropertyPage() {
                             </p>
                             <p className="text-xs text-gray-600 mt-1">
                               Your{" "}
-                              {portfolioStats?.shares_owned ?? userSharesOwned}{" "}
+                              {displaySharesOwned}{" "}
                               shares are ERC-1155 tokens on Arbitrum
                             </p>
                           </div>
@@ -1225,8 +1401,12 @@ export default function PropertyPage() {
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     {marketplaceListings.map((listing) => {
-                      const pricePerShare = parseFloat(listing.pricePerShare);
-                      const totalPrice = parseFloat(listing.totalPrice);
+                      const pricePerShare = parseFloat(
+                        String(listing.pricePerShare || 0)
+                      );
+                      const totalPrice = parseFloat(
+                        String(listing.totalPrice || 0)
+                      );
                       const isMyListing =
                         address &&
                         listing.sellerWallet.toLowerCase() ===
@@ -1402,9 +1582,12 @@ export default function PropertyPage() {
                         <strong className="font-semibold">
                           Secondary Market:
                         </strong>{" "}
-                        {marketplaceListings
-                          .reduce((t, l) => t + Number(l.sharesAmount), 0)
-                          .toLocaleString()}{" "}
+                        {(
+                          marketplaceListings.reduce(
+                            (t, l) => t + Number(l.sharesAmount || 0),
+                            0
+                          ) || 0
+                        ).toLocaleString()}{" "}
                         shares listed by existing investors. Prices may differ
                         from the original price. A 2.5% marketplace fee applies
                         (deducted from seller).
@@ -1421,7 +1604,7 @@ export default function PropertyPage() {
                 <div className="mb-6">
                   <div className="flex items-center justify-between mb-2">
                     <span className="text-2xl font-bold text-gray-900">
-                      ${pricePerShare.toLocaleString()}
+                      ${(pricePerShare || 0).toLocaleString()}
                     </span>
                     <span className="text-sm text-gray-600">per share</span>
                   </div>
@@ -1442,8 +1625,8 @@ export default function PropertyPage() {
                     />
                   </div>
                   <div className="text-sm text-gray-600">
-                    {sharesSold.toLocaleString()} of{" "}
-                    {property.total_shares.toLocaleString()} shares sold
+                    {(sharesSold || 0).toLocaleString()} of{" "}
+                    {(property.total_shares || 0).toLocaleString()} shares sold
                   </div>
                 </div>
 
@@ -1490,7 +1673,7 @@ export default function PropertyPage() {
                     </div>
 
                     <button
-                      onClick={() => setShowInvestmentDialog(true)}
+                      onClick={handleInvestClick}
                       className="w-full py-4 bg-gradient-to-r from-primary-600 to-web3-600 text-white font-bold rounded-xl hover:shadow-xl transition-all text-lg group"
                     >
                       <span className="flex items-center justify-center gap-2">
@@ -1564,12 +1747,12 @@ export default function PropertyPage() {
                             Total Shares Listed
                           </div>
                           <div className="text-xl font-bold text-gray-900">
-                            {marketplaceListings
-                              .reduce(
-                                (sum, l) => sum + Number(l.sharesAmount),
+                            {(
+                              marketplaceListings.reduce(
+                                (sum, l) => sum + Number(l.sharesAmount || 0),
                                 0
-                              )
-                              .toLocaleString()}
+                              ) || 0
+                            ).toLocaleString()}
                           </div>
                         </div>
 
@@ -1579,17 +1762,21 @@ export default function PropertyPage() {
                           </div>
                           <div className="text-lg font-bold text-purple-600">
                             $
-                            {Math.min(
-                              ...marketplaceListings.map((l) =>
-                                parseFloat(l.pricePerShare)
-                              )
-                            ).toFixed(2)}{" "}
+                            {marketplaceListings.length > 0
+                              ? Math.min(
+                                  ...marketplaceListings.map((l) =>
+                                    parseFloat(String(l.pricePerShare || 0))
+                                  )
+                                ).toFixed(2)
+                              : "0.00"}{" "}
                             - $
-                            {Math.max(
-                              ...marketplaceListings.map((l) =>
-                                parseFloat(l.pricePerShare)
-                              )
-                            ).toFixed(2)}
+                            {marketplaceListings.length > 0
+                              ? Math.max(
+                                  ...marketplaceListings.map((l) =>
+                                    parseFloat(String(l.pricePerShare || 0))
+                                  )
+                                ).toFixed(2)
+                              : "0.00"}
                           </div>
                         </div>
                       </div>
@@ -1694,13 +1881,13 @@ export default function PropertyPage() {
                   <div className="flex justify-between items-center">
                     <span className="text-sm text-gray-600">Total Shares</span>
                     <span className="font-bold text-gray-900">
-                      {property.total_shares.toLocaleString()}
+                      {(property.total_shares || 0).toLocaleString()}
                     </span>
                   </div>
                   <div className="flex justify-between items-center">
                     <span className="text-sm text-gray-600">Sold</span>
                     <span className="font-bold text-blue-600">
-                      {sharesSold.toLocaleString()}
+                      {(sharesSold || 0).toLocaleString()}
                     </span>
                   </div>
                   <div className="flex justify-between items-center">
@@ -2071,34 +2258,13 @@ export default function PropertyPage() {
           availableShares={Number(availableShares)}
           onSuccess={() => {
             setShowInvestmentDialog(false);
-            // Refetch property and portfolio data for instant UI update
-            (async () => {
-              try {
-                setIsLoading(true);
-                const response = await fetch(`/api/property/${tokenId}`);
-                if (response.ok) {
-                  const data = await response.json();
-                  setProperty(data.property);
-                }
-              } finally {
-                setIsLoading(false);
-              }
-            })();
-            (async () => {
-              try {
-                if (!address || !tokenId) return;
-                const res = await fetch(`/api/portfolio/${address}/${tokenId}`);
-                if (res.ok) {
-                  const data = await res.json();
-                  setPortfolioStats({
-                    shares_owned: data.shares_owned || 0,
-                    total_invested: parseFloat(data.total_invested || "0"),
-                  });
-                }
-              } catch {
-                setPortfolioStats(null);
-              }
-            })();
+            // Invalidate queries to automatically refetch updated data
+            queryClient.invalidateQueries({ queryKey: queryKeys.property(tokenId) });
+            if (address && tokenId) {
+              queryClient.invalidateQueries({ queryKey: queryKeys.portfolioStats(address, tokenId) });
+              queryClient.invalidateQueries({ queryKey: queryKeys.portfolio(address) });
+            }
+            queryClient.invalidateQueries({ queryKey: queryKeys.listings() });
           }}
         />
       </div>

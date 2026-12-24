@@ -1,5 +1,12 @@
 /**
  * Image utility functions for handling IPFS and regular URLs
+ * 
+ * NOTE: For production, consider using image-utils-optimized.ts which includes:
+ * - Multiple gateway fallbacks
+ * - Metadata caching
+ * - Better error handling
+ * 
+ * This file maintains backward compatibility.
  */
 
 const IPFS_GATEWAY = process.env.NEXT_PUBLIC_PINATA_GATEWAY || 'gateway.pinata.cloud'
@@ -7,6 +14,8 @@ const IPFS_GATEWAY = process.env.NEXT_PUBLIC_PINATA_GATEWAY || 'gateway.pinata.c
 /**
  * Convert any image reference to a proper URL
  * Handles IPFS URLs, hashes, and regular URLs
+ * 
+ * @deprecated For production, use getImageUrl from image-utils-optimized.ts
  */
 export function getImageUrl(image: string | undefined | null): string {
   if (!image) return ''
@@ -23,7 +32,7 @@ export function getImageUrl(image: string | undefined | null): string {
   }
   
   // If it's just a CID/hash (starts with Qm or bafy), add gateway
-  if (image.startsWith('Qm') || image.startsWith('bafy')) {
+  if (image.startsWith('Qm') || image.startsWith('bafy') || image.startsWith('bafk')) {
     return `https://${IPFS_GATEWAY}/ipfs/${image}`
   }
   
@@ -44,10 +53,12 @@ export function getImageUrls(images: string[] | undefined | null): string[] {
 
 /**
  * Validate if an image URL is accessible
+ * 
+ * @deprecated For production, use validateImageUrl from image-utils-optimized.ts (includes caching)
  */
 export async function validateImageUrl(url: string): Promise<boolean> {
   try {
-    const response = await fetch(url, { method: 'HEAD' })
+    const response = await fetch(url, { method: 'HEAD', cache: 'force-cache' })
     return response.ok
   } catch {
     return false

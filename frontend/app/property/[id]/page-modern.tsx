@@ -7,7 +7,8 @@ import { CONTRACTS, PROPERTY_SHARE_1155_ABI } from "@/lib/contracts";
 import { BuySharesForm } from "@/components/BuySharesForm";
 import { ClaimRewards } from "@/components/ClaimRewards";
 import { WalletButton } from "@/components/WalletButton";
-import { getImageUrl } from "@/lib/image-utils";
+import { extractPropertyImages } from "@/lib/property-images";
+import { useMemo } from "react";
 import { useAuth } from "@/contexts/AuthContext";
 import Link from "next/link";
 import {
@@ -23,6 +24,7 @@ import {
   Building2,
   DollarSign,
 } from "lucide-react";
+import { logger } from "@/lib/logger";
 
 interface PropertyData {
   id: string;
@@ -95,7 +97,7 @@ export default function PropertyPage() {
           setMarketplaceListings(propertyListings);
         }
       } catch (error) {
-        console.error("Error fetching marketplace listings:", error);
+        logger.error("Error fetching marketplace listings", error);
       }
     };
 
@@ -180,19 +182,14 @@ export default function PropertyPage() {
   const fundingProgress =
     (Number(totalSupplyValue) / Number(totalShares)) * 100;
 
-  // Get property images with fallback
-  const images =
-    property.images && property.images.length > 0
-      ? property.images
-          .map((img) => getImageUrl(img))
-          .filter((url): url is string => url !== null && url !== "")
-      : [];
-
-  if (images.length === 0) {
-    images.push(
-      "https://images.unsplash.com/photo-1600596542815-ffad4c1539a9?w=1200&h=800&fit=crop"
-    );
-  }
+  // Get property images using helper function (handles titleImage + interiorImages)
+  const images = useMemo(() => {
+    const imageData = extractPropertyImages(property as any);
+    const allImages = imageData.allImages.length > 0 
+      ? imageData.allImages 
+      : ["https://images.unsplash.com/photo-1600596542815-ffad4c1539a9?w=1200&h=800&fit=crop"];
+    return allImages;
+  }, [property]);
 
   const amenities =
     property.amenities && property.amenities.length > 0

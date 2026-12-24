@@ -1,5 +1,17 @@
-// Upload a single file to IPFS
-export async function uploadFileToIPFS(file: File): Promise<{
+import { logger } from "./logger";
+
+// Upload a single file to IPFS with timeout
+export interface FileUploadOptions {
+  propertyName?: string;
+  fileType?: string;
+  index?: number;
+  groupId?: string;
+}
+
+export async function uploadFileToIPFS(
+  file: File,
+  options?: FileUploadOptions
+): Promise<{
   success: boolean;
   ipfsHash?: string;
   ipfsUrl?: string;
@@ -7,23 +19,63 @@ export async function uploadFileToIPFS(file: File): Promise<{
   error?: string;
 }> {
   try {
-    const formData = new FormData();
-    formData.append("file", file);
-
-    const response = await fetch("/api/ipfs/upload", {
-      method: "POST",
-      body: formData,
-    });
-
-    const data = await response.json();
-
-    if (!response.ok) {
-      throw new Error(data.error || "Upload failed");
+    // Validate file
+    if (!file || file.size === 0) {
+      throw new Error("Invalid file: file is empty or missing");
     }
 
-    return data;
+    // Check file size (max 50MB)
+    const maxSize = 50 * 1024 * 1024; // 50MB
+    if (file.size > maxSize) {
+      throw new Error(`File too large: ${(file.size / 1024 / 1024).toFixed(2)}MB. Maximum size is 50MB`);
+    }
+
+    const formData = new FormData();
+    formData.append("file", file);
+    
+    // Add optional metadata
+    if (options?.propertyName) {
+      formData.append("propertyName", options.propertyName);
+    }
+    if (options?.fileType) {
+      formData.append("fileType", options.fileType);
+    }
+    if (options?.index !== undefined) {
+      formData.append("index", options.index.toString());
+    }
+    if (options?.groupId) {
+      formData.append("groupId", options.groupId);
+    }
+
+    // Create abort controller for timeout
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 120000); // 2 minute timeout
+
+    try {
+      const response = await fetch("/api/ipfs/upload", {
+        method: "POST",
+        body: formData,
+        signal: controller.signal,
+      });
+
+      clearTimeout(timeoutId);
+
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({ error: "Upload failed" }));
+        throw new Error(errorData.error || `Upload failed: ${response.status}`);
+      }
+
+      const data = await response.json();
+      return data;
+    } catch (fetchError: any) {
+      clearTimeout(timeoutId);
+      if (fetchError.name === 'AbortError') {
+        throw new Error("Upload timeout: File upload took too long. Please try again with a smaller file.");
+      }
+      throw fetchError;
+    }
   } catch (error) {
-    console.error("IPFS upload error:", error);
+    logger.error("IPFS upload error", error, { fileName: file?.name, fileSize: file?.size });
     return {
       success: false,
       error: (error as Error).message,
@@ -31,8 +83,17 @@ export async function uploadFileToIPFS(file: File): Promise<{
   }
 }
 
-// Upload multiple files to IPFS
-export async function uploadMultipleFilesToIPFS(files: File[]): Promise<{
+// Upload multiple files to IPFS with timeout
+export interface MultipleFilesUploadOptions {
+  propertyName?: string;
+  fileType?: string;
+  groupId?: string;
+}
+
+export async function uploadMultipleFilesToIPFS(
+  files: File[],
+  options?: MultipleFilesUploadOptions
+): Promise<{
   success: boolean;
   files?: Array<{
     filename: string;
@@ -43,25 +104,74 @@ export async function uploadMultipleFilesToIPFS(files: File[]): Promise<{
   error?: string;
 }> {
   try {
+    // Validate files
+    if (!files || files.length === 0) {
+      throw new Error("No files provided");
+    }
+
+    // Validate each file
+    const maxSize = 50 * 1024 * 1024; // 50MB per file
+    const totalSize = files.reduce((sum, file) => sum + file.size, 0);
+    const maxTotalSize = 500 * 1024 * 1024; // 500MB total
+
+    for (const file of files) {
+      if (file.size === 0) {
+        throw new Error(`File ${file.name} is empty`);
+      }
+      if (file.size > maxSize) {
+        throw new Error(`File ${file.name} is too large: ${(file.size / 1024 / 1024).toFixed(2)}MB. Maximum size is 50MB per file`);
+      }
+    }
+
+    if (totalSize > maxTotalSize) {
+      throw new Error(`Total file size too large: ${(totalSize / 1024 / 1024).toFixed(2)}MB. Maximum total size is 500MB`);
+    }
+
     const formData = new FormData();
     files.forEach((file) => {
       formData.append("files", file);
     });
-
-    const response = await fetch("/api/ipfs/upload", {
-      method: "PUT",
-      body: formData,
-    });
-
-    const data = await response.json();
-
-    if (!response.ok) {
-      throw new Error(data.error || "Upload failed");
+    
+    // Add optional metadata
+    if (options?.propertyName) {
+      formData.append("propertyName", options.propertyName);
+    }
+    if (options?.fileType) {
+      formData.append("fileType", options.fileType);
+    }
+    if (options?.groupId) {
+      formData.append("groupId", options.groupId);
     }
 
-    return data;
+    // Create abort controller for timeout (longer for multiple files)
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 300000); // 5 minute timeout for multiple files
+
+    try {
+      const response = await fetch("/api/ipfs/upload", {
+        method: "PUT",
+        body: formData,
+        signal: controller.signal,
+      });
+
+      clearTimeout(timeoutId);
+
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({ error: "Upload failed" }));
+        throw new Error(errorData.error || `Upload failed: ${response.status}`);
+      }
+
+      const data = await response.json();
+      return data;
+    } catch (fetchError: any) {
+      clearTimeout(timeoutId);
+      if (fetchError.name === 'AbortError') {
+        throw new Error("Upload timeout: File upload took too long. Please try again with fewer or smaller files.");
+      }
+      throw fetchError;
+    }
   } catch (error) {
-    console.error("Multiple IPFS upload error:", error);
+    logger.error("Multiple IPFS upload error", error, { fileCount: files?.length });
     return {
       success: false,
       error: (error as Error).message,
@@ -69,7 +179,7 @@ export async function uploadMultipleFilesToIPFS(files: File[]): Promise<{
   }
 }
 
-// Upload JSON metadata to IPFS
+// Upload JSON metadata to IPFS with timeout
 export async function uploadJSONToIPFS(data: any): Promise<{
   success: boolean;
   ipfsHash?: string;
@@ -78,23 +188,43 @@ export async function uploadJSONToIPFS(data: any): Promise<{
   error?: string;
 }> {
   try {
-    const response = await fetch("/api/ipfs/upload", {
-      method: "PATCH",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(data),
-    });
-
-    const result = await response.json();
-
-    if (!response.ok) {
-      throw new Error(result.error || "Upload failed");
+    // Validate data
+    if (!data) {
+      throw new Error("No data provided");
     }
 
-    return result;
+    // Create abort controller for timeout
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 60000); // 1 minute timeout for JSON
+
+    try {
+      const response = await fetch("/api/ipfs/upload", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(data),
+        signal: controller.signal,
+      });
+
+      clearTimeout(timeoutId);
+
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({ error: "Upload failed" }));
+        throw new Error(errorData.error || `Upload failed: ${response.status}`);
+      }
+
+      const result = await response.json();
+      return result;
+    } catch (fetchError: any) {
+      clearTimeout(timeoutId);
+      if (fetchError.name === 'AbortError') {
+        throw new Error("Upload timeout: Metadata upload took too long. Please try again.");
+      }
+      throw fetchError;
+    }
   } catch (error) {
-    console.error("JSON IPFS upload error:", error);
+    logger.error("JSON IPFS upload error", error);
     return {
       success: false,
       error: (error as Error).message,
@@ -114,9 +244,16 @@ export function getIPFSUrl(ipfsHash: string, gateway?: string): string {
   return `https://${selectedGateway}/ipfs/${hash}`;
 }
 
-// Upload property documents (images + docs) and create metadata
+/**
+ * @deprecated This function is deprecated. Use the API route /api/property/upload-metadata instead.
+ * Property images should now be uploaded to Supabase Storage, not IPFS.
+ * This function is kept for backward compatibility but should not be used for new property uploads.
+ * 
+ * Upload property documents to IPFS (documents only, not images)
+ * Note: Property images should be uploaded via Supabase Storage using uploadPropertyImages from supabase-storage.ts
+ */
 export async function uploadPropertyDocuments(data: {
-  images: File[];
+  images: File[]; // @deprecated - images should be uploaded to Supabase Storage, not IPFS
   titleDeed?: File;
   valuationReport?: File;
   taxClearance?: File;
@@ -128,49 +265,115 @@ export async function uploadPropertyDocuments(data: {
   error?: string;
 }> {
   try {
-    // 1. Upload all images
-    const imageUploads = await uploadMultipleFilesToIPFS(data.images);
-    if (!imageUploads.success) {
-      throw new Error("Failed to upload images");
+    // Extract property name for file naming
+    const propertyName = data.propertyData?.name || "property";
+    const groupId = process.env.NEXT_PUBLIC_PINATA_GROUP_ID || "888c0f02-952a-4c45-97a9-4d67036df61c";
+
+    logger.warn("⚠️ uploadPropertyDocuments is deprecated. Use /api/property/upload-metadata for hybrid storage (Supabase + IPFS)");
+
+    logger.info("📤 Starting property documents upload to IPFS", {
+      propertyName,
+      hasTitleDeed: !!data.titleDeed,
+      hasValuationReport: !!data.valuationReport,
+      hasTaxClearance: !!data.taxClearance,
+      groupId,
+      note: "Property images should be uploaded to Supabase Storage, not IPFS",
+    });
+
+    // Note: Images are still supported for backward compatibility but should use Supabase Storage
+    // Upload images to IPFS if provided (deprecated)
+    let imageUrls: string[] = [];
+    if (data.images && data.images.length > 0) {
+      logger.warn("⚠️ Uploading images to IPFS is deprecated. Consider using Supabase Storage instead.");
+      logger.info("📤 Uploading images to IPFS (deprecated)...");
+      const imageUploads = await uploadMultipleFilesToIPFS(data.images, {
+        propertyName,
+        fileType: "image",
+        groupId,
+      });
+      if (imageUploads.success && imageUploads.files) {
+        imageUrls = imageUploads.files.map((f) => f.ipfsUrl);
+        logger.info("✅ Images uploaded to IPFS (deprecated)", { count: imageUploads.files.length });
+      }
     }
 
-    // 2. Upload documents
+    // 2. Upload documents in parallel (not sequential) with property context
     const documents: any = {};
+    const documentUploads: Promise<void>[] = [];
 
     if (data.titleDeed) {
-      const titleDeedUpload = await uploadFileToIPFS(data.titleDeed);
-      if (titleDeedUpload.success) {
-        documents.titleDeed = titleDeedUpload.ipfsUrl;
-      }
+      documentUploads.push(
+        uploadFileToIPFS(data.titleDeed, {
+          propertyName,
+          fileType: "title-deed",
+          groupId,
+        }).then((result) => {
+          if (result.success) {
+            documents.titleDeed = result.ipfsUrl;
+            logger.info("✅ Title deed uploaded");
+          } else {
+            logger.warn("⚠️ Title deed upload failed", { error: result.error });
+          }
+        })
+      );
     }
 
     if (data.valuationReport) {
-      const valuationUpload = await uploadFileToIPFS(data.valuationReport);
-      if (valuationUpload.success) {
-        documents.valuationReport = valuationUpload.ipfsUrl;
-      }
+      documentUploads.push(
+        uploadFileToIPFS(data.valuationReport, {
+          propertyName,
+          fileType: "valuation-report",
+          groupId,
+        }).then((result) => {
+          if (result.success) {
+            documents.valuationReport = result.ipfsUrl;
+            logger.info("✅ Valuation report uploaded");
+          } else {
+            logger.warn("⚠️ Valuation report upload failed", { error: result.error });
+          }
+        })
+      );
     }
 
     if (data.taxClearance) {
-      const taxUpload = await uploadFileToIPFS(data.taxClearance);
-      if (taxUpload.success) {
-        documents.taxClearance = taxUpload.ipfsUrl;
-      }
+      documentUploads.push(
+        uploadFileToIPFS(data.taxClearance, {
+          propertyName,
+          fileType: "tax-clearance",
+          groupId,
+        }).then((result) => {
+          if (result.success) {
+            documents.taxClearance = result.ipfsUrl;
+            logger.info("✅ Tax clearance uploaded");
+          } else {
+            logger.warn("⚠️ Tax clearance upload failed", { error: result.error });
+          }
+        })
+      );
+    }
+
+    // Wait for all document uploads to complete in parallel
+    if (documentUploads.length > 0) {
+      logger.info("📤 Uploading documents in parallel...");
+      await Promise.all(documentUploads);
+      logger.info("✅ All documents uploaded");
     }
 
     // 3. Create metadata JSON
     const metadata = {
       ...data.propertyData,
-      images: imageUploads.files?.map((f) => f.ipfsUrl) || [],
+      images: imageUrls, // IPFS URLs (deprecated - should use Supabase URLs)
       documents,
       uploadedAt: new Date().toISOString(),
     };
 
     // 4. Upload metadata JSON
+    logger.info("📤 Uploading metadata...");
     const metadataUpload = await uploadJSONToIPFS(metadata);
     if (!metadataUpload.success) {
-      throw new Error("Failed to upload metadata");
+      throw new Error(metadataUpload.error || "Failed to upload metadata");
     }
+    logger.info("✅ Metadata uploaded", { metadataUrl: metadataUpload.ipfsUrl });
 
     return {
       success: true,
@@ -178,7 +381,7 @@ export async function uploadPropertyDocuments(data: {
       metadataUrl: metadataUpload.ipfsUrl,
     };
   } catch (error) {
-    console.error("Property documents upload error:", error);
+    logger.error("❌ Property documents upload error", error);
     return {
       success: false,
       error: (error as Error).message,
@@ -200,27 +403,74 @@ export async function uploadKYCDocuments(data: {
   error?: string;
 }> {
   try {
-    const documents: any = {};
+    logger.info("📤 Starting KYC documents upload", {
+      hasIdFront: !!data.idFront,
+      hasIdBack: !!data.idBack,
+      hasAddressProof: !!data.addressProof,
+      hasSelfie: !!data.selfie,
+    });
 
-    // Upload all KYC documents
+    const documents: any = {};
+    const documentUploads: Promise<void>[] = [];
+
+    // Upload all KYC documents in parallel
     if (data.idFront) {
-      const upload = await uploadFileToIPFS(data.idFront);
-      if (upload.success) documents.idFront = upload.ipfsUrl;
+      documentUploads.push(
+        uploadFileToIPFS(data.idFront).then((result) => {
+          if (result.success) {
+            documents.idFront = result.ipfsUrl;
+            logger.info("✅ ID Front uploaded");
+          } else {
+            logger.warn("⚠️ ID Front upload failed", { error: result.error });
+          }
+        })
+      );
     }
 
     if (data.idBack) {
-      const upload = await uploadFileToIPFS(data.idBack);
-      if (upload.success) documents.idBack = upload.ipfsUrl;
+      documentUploads.push(
+        uploadFileToIPFS(data.idBack).then((result) => {
+          if (result.success) {
+            documents.idBack = result.ipfsUrl;
+            logger.info("✅ ID Back uploaded");
+          } else {
+            logger.warn("⚠️ ID Back upload failed", { error: result.error });
+          }
+        })
+      );
     }
 
     if (data.addressProof) {
-      const upload = await uploadFileToIPFS(data.addressProof);
-      if (upload.success) documents.addressProof = upload.ipfsUrl;
+      documentUploads.push(
+        uploadFileToIPFS(data.addressProof).then((result) => {
+          if (result.success) {
+            documents.addressProof = result.ipfsUrl;
+            logger.info("✅ Address Proof uploaded");
+          } else {
+            logger.warn("⚠️ Address Proof upload failed", { error: result.error });
+          }
+        })
+      );
     }
 
     if (data.selfie) {
-      const upload = await uploadFileToIPFS(data.selfie);
-      if (upload.success) documents.selfie = upload.ipfsUrl;
+      documentUploads.push(
+        uploadFileToIPFS(data.selfie).then((result) => {
+          if (result.success) {
+            documents.selfie = result.ipfsUrl;
+            logger.info("✅ Selfie uploaded");
+          } else {
+            logger.warn("⚠️ Selfie upload failed", { error: result.error });
+          }
+        })
+      );
+    }
+
+    // Wait for all document uploads to complete in parallel
+    if (documentUploads.length > 0) {
+      logger.info("📤 Uploading KYC documents in parallel...");
+      await Promise.all(documentUploads);
+      logger.info("✅ All KYC documents uploaded");
     }
 
     // Create KYC metadata JSON
@@ -231,10 +481,12 @@ export async function uploadKYCDocuments(data: {
     };
 
     // Upload metadata
+    logger.info("📤 Uploading KYC metadata...");
     const metadataUpload = await uploadJSONToIPFS(kycMetadata);
     if (!metadataUpload.success) {
-      throw new Error("Failed to upload KYC metadata");
+      throw new Error(metadataUpload.error || "Failed to upload KYC metadata");
     }
+    logger.info("✅ KYC metadata uploaded", { metadataUrl: metadataUpload.ipfsUrl });
 
     return {
       success: true,
@@ -242,7 +494,7 @@ export async function uploadKYCDocuments(data: {
       documentUrl: metadataUpload.ipfsUrl,
     };
   } catch (error) {
-    console.error("KYC documents upload error:", error);
+    logger.error("❌ KYC documents upload error", error);
     return {
       success: false,
       error: (error as Error).message,
@@ -312,7 +564,7 @@ export async function uploadSBTMetadata(data: {
 
     return uploadResult;
   } catch (error) {
-    console.error("SBT metadata upload error:", error);
+    logger.error("SBT metadata upload error", error);
     return {
       success: false,
       error: (error as Error).message,

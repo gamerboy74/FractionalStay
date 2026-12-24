@@ -12,6 +12,9 @@ import { useToast } from "@/contexts/ToastContext";
 import { logger } from "@/lib/logger";
 import { parseUnits, formatUnits } from "viem";
 import { X, Loader2, Coins, DollarSign, AlertCircle } from "lucide-react";
+import { getAuthHeaders } from "@/lib/client-auth";
+import { useQueryClient } from "@tanstack/react-query";
+import { queryKeys } from "@/lib/queryClient";
 
 // Global set to track processed transactions across all component instances
 // This prevents duplicate processing even if React Strict Mode runs effects twice
@@ -45,6 +48,7 @@ export function MarketplacePurchaseDialog({
 }: MarketplacePurchaseDialogProps) {
   const { address } = useAccount();
   const { addToast } = useToast();
+  const queryClient = useQueryClient();
   const [quantity, setQuantity] = useState(1);
   const processedHashRef = useRef<string | null>(null);
   const {
@@ -114,9 +118,13 @@ export function MarketplacePurchaseDialog({
     });
 
     // Sync with database and wait for completion before calling onSuccess
+    const authHeaders = getAuthHeaders(address);
     fetch("/api/marketplace/purchase", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders,
+      },
       body: JSON.stringify({
         listingId: listing.listingId,
         buyerWallet: address,
@@ -127,9 +135,18 @@ export function MarketplacePurchaseDialog({
         transactionHash: hashString,
       }),
     })
-      .then((response) => {
+      .then(async (response) => {
         if (!response.ok) {
-          throw new Error("Failed to sync purchase to database");
+          // Try to get error details from response
+          let errorMessage = "Failed to sync purchase to database";
+          try {
+            const errorData = await response.json();
+            errorMessage = errorData.message || errorData.error || errorMessage;
+          } catch {
+            // If response is not JSON, use status text
+            errorMessage = `${errorMessage}: ${response.statusText}`;
+          }
+          throw new Error(errorMessage);
         }
         return response.json();
       })
@@ -141,6 +158,35 @@ export function MarketplacePurchaseDialog({
             quantity > 1 ? "s" : ""
           }!`
         );
+        
+        // Invalidate queries to automatically refetch updated data
+        // Invalidate marketplace listings to show updated listing (reduced shares or SOLD status)
+        queryClient.invalidateQueries({ queryKey: queryKeys.listings() });
+        
+        // Invalidate buyer's portfolio to show newly purchased shares on dashboard
+        if (address) {
+          queryClient.invalidateQueries({ queryKey: queryKeys.portfolio(address) });
+          // Invalidate buyer's portfolio stats for this property
+          if (listing?.tokenId) {
+            queryClient.invalidateQueries({ queryKey: queryKeys.portfolioStats(address, listing.tokenId) });
+          }
+        }
+        
+        // Invalidate seller's portfolio if they sold all shares
+        if (listing?.sellerWallet) {
+          queryClient.invalidateQueries({ queryKey: queryKeys.portfolio(listing.sellerWallet) });
+          // Invalidate seller's portfolio stats for this property
+          if (listing?.tokenId) {
+            queryClient.invalidateQueries({ queryKey: queryKeys.portfolioStats(listing.sellerWallet, listing.tokenId) });
+          }
+        }
+        
+        logger.info("🔄 Invalidated queries after purchase", {
+          listingId: listing.listingId,
+          buyer: address,
+          seller: listing.sellerWallet,
+        });
+        
         refetchBalance();
         refetchAllowance();
         // Call onSuccess after database sync completes so parent can refetch with updated data
@@ -148,8 +194,32 @@ export function MarketplacePurchaseDialog({
         onClose();
       })
       .catch((error) => {
-        logger.error("Error syncing purchase to database", error);
+        logger.error("Error syncing purchase to database", {
+          error: error.message || error,
+          listingId: listing.listingId,
+          hash: hashString,
+        });
+        
+        // Still invalidate queries even if database sync failed
+        // Transaction succeeded on blockchain, so UI should reflect the purchase
+        queryClient.invalidateQueries({ queryKey: queryKeys.listings() });
+        if (address) {
+          queryClient.invalidateQueries({ queryKey: queryKeys.portfolio(address) });
+          // Invalidate buyer's portfolio stats for this property
+          if (listing?.tokenId) {
+            queryClient.invalidateQueries({ queryKey: queryKeys.portfolioStats(address, listing.tokenId) });
+          }
+        }
+        if (listing?.sellerWallet) {
+          queryClient.invalidateQueries({ queryKey: queryKeys.portfolio(listing.sellerWallet) });
+          // Invalidate seller's portfolio stats for this property
+          if (listing?.tokenId) {
+            queryClient.invalidateQueries({ queryKey: queryKeys.portfolioStats(listing.sellerWallet, listing.tokenId) });
+          }
+        }
+        
         // Still show success and close dialog, but log the error
+        // Transaction succeeded on blockchain, database sync is secondary
         addToast(
           "success",
           `Successfully purchased ${quantity} share${

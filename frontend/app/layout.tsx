@@ -1,6 +1,7 @@
 import type { Metadata } from 'next'
 import './globals.css'
 import { Providers } from './providers'
+import { ErrorBoundaryWrapper } from '@/components/ErrorBoundaryWrapper'
 
 export const metadata: Metadata = {
   title: 'FractionalStay - Fractional Real Estate Ownership',
@@ -15,7 +16,9 @@ export default function RootLayout({
   return (
     <html lang="en">
       <body>
-        <Providers>{children}</Providers>
+        <ErrorBoundaryWrapper>
+          <Providers>{children}</Providers>
+        </ErrorBoundaryWrapper>
       </body>
     </html>
   )

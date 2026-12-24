@@ -1,43 +1,78 @@
 import { NextResponse } from 'next/server'
+import { NextRequest } from 'next/server'
 import { supabaseAdmin } from '@/lib/supabase'
 import { logger } from '@/lib/logger'
+import { REVALIDATE_ROUTE_CONFIG, CACHE_TIERS } from '@/lib/api-utils'
+import { rateLimit } from '@/lib/rate-limit'
+import { validateWalletAddress } from '@/lib/input-validator'
+import { sanitizeError, createErrorResponse } from '@/lib/api-errors'
+import { getCachedResponse, setCachedResponse, CACHE_TTL } from '@/lib/api-cache'
+
+// Cache portfolio for 30 seconds (changes with transactions but not too frequently)
+export const dynamic = REVALIDATE_ROUTE_CONFIG(30).dynamic
+export const revalidate = REVALIDATE_ROUTE_CONFIG(30).revalidate
+export const fetchCache = REVALIDATE_ROUTE_CONFIG(30).fetchCache
 
 /**
  * GET /api/users/[wallet]/portfolio
  * Fetch user's property portfolio with details
  */
 export async function GET(
-  request: Request,
+  request: NextRequest,
   { params }: { params: { wallet: string } }
 ) {
   try {
+    // Rate limiting
+    const rateLimitResult = await rateLimit(request, { routeType: 'READ' })
+    if (!rateLimitResult.success) {
+      return NextResponse.json(
+        { 
+          error: 'Too many requests',
+          message: 'Rate limit exceeded. Please try again later.',
+          retryAfter: Math.ceil((rateLimitResult.reset - Date.now()) / 1000)
+        },
+        { 
+          status: 429,
+          headers: {
+            'X-RateLimit-Limit': rateLimitResult.limit.toString(),
+            'X-RateLimit-Remaining': rateLimitResult.remaining.toString(),
+            'X-RateLimit-Reset': rateLimitResult.reset.toString(),
+            'Retry-After': Math.ceil((rateLimitResult.reset - Date.now()) / 1000).toString(),
+          }
+        }
+      )
+    }
+
     const { wallet } = params
-    const normalizedWallet = wallet?.toLowerCase() || ''
-
-    // Test query to verify supabase is working
-    const testQuery = await (supabaseAdmin as any)
-      .from('user_portfolios')
-      .select('user_wallet')
-      .limit(5)
     
-    console.log('=== PORTFOLIO API DEBUG ===')
-    console.log('1. Wallet from params:', wallet)
-    console.log('2. Normalized wallet:', normalizedWallet)
-    console.log('3. Supabase test query (all wallets):', testQuery.data?.map((r: any) => r.user_wallet))
-    console.log('4. Supabase test error:', testQuery.error)
+    // Validate wallet address
+    const validatedWallet = validateWalletAddress(wallet, 'wallet')
+    if (validatedWallet instanceof NextResponse) {
+      return validatedWallet
+    }
+    const normalizedWallet = validatedWallet
 
-    // Fetch portfolio
+    // Check cache
+    const cached = getCachedResponse<{
+      portfolio: unknown[]
+      summary: Record<string, string | number>
+    }>('/api/users/[wallet]/portfolio', { wallet: normalizedWallet })
+
+    if (cached) {
+      return NextResponse.json(cached, {
+        headers: {
+          ...CACHE_TIERS.DYNAMIC,
+          'X-Cache': 'HIT',
+        },
+      })
+    }
+
+    // Fetch portfolio - select only needed fields
     const { data: portfolioData, error: portfolioError } = await (supabaseAdmin as any)
       .from('user_portfolios')
-      .select('*')
+      .select('token_id, user_wallet, shares_owned, total_invested, property_name, last_updated')
       .eq('user_wallet', normalizedWallet)
       .order('last_updated', { ascending: false })
-
-    console.log('5. Portfolio query result:')
-    console.log('   - Found:', portfolioData?.length || 0)
-    console.log('   - Error:', portfolioError)
-    console.log('   - Data:', portfolioData)
-    console.log('=== END DEBUG ===\n')
 
     logger.info('Portfolio query result', { 
       found: portfolioData?.length || 0,
@@ -63,11 +98,11 @@ export async function GET(
       })
     }
 
-    // Fetch property details separately
+    // Fetch property details separately - select only needed fields
     const tokenIds = portfolioData.map((p: any) => p.token_id)
     const { data: propertiesData, error: propertiesError } = await (supabaseAdmin as any)
       .from('properties')
-      .select('*')
+      .select('token_id, name, location, property_type, total_shares, price_per_share, images, status')
       .in('token_id', tokenIds)
 
     if (propertiesError) {
@@ -114,7 +149,7 @@ export async function GET(
       properties: portfolio.length 
     })
 
-    return NextResponse.json({
+    const response = {
       portfolio: portfolio,
       summary: {
         total_properties: portfolio.length,
@@ -125,13 +160,31 @@ export async function GET(
           ? ((currentValue - totalInvested) / totalInvested * 100).toFixed(2)
           : '0.00'
       }
+    }
+
+    // Cache the response
+    setCachedResponse(
+      '/api/users/[wallet]/portfolio',
+      response,
+      CACHE_TTL.USER_SPECIFIC,
+      { wallet: normalizedWallet }
+    )
+
+    return NextResponse.json(response, {
+      headers: {
+        ...CACHE_TIERS.DYNAMIC,
+        'X-Cache': 'MISS',
+      },
     })
 
-  } catch (error: any) {
-    logger.error('Error fetching portfolio', { error, wallet: 'request-failed' })
-    return NextResponse.json(
-      { error: error.message || 'Failed to fetch portfolio' },
-      { status: 500 }
+  } catch (error: unknown) {
+    logger.error('Error fetching portfolio', error, { wallet: 'request-failed' })
+    const sanitizedError = sanitizeError(error)
+    return createErrorResponse(
+      'Failed to fetch portfolio',
+      500,
+      sanitizedError,
+      'INTERNAL_ERROR'
     )
   }
 }

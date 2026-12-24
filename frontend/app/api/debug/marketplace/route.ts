@@ -1,5 +1,12 @@
 import { NextResponse } from 'next/server'
 import { supabaseAdmin } from '@/lib/supabase'
+import { DYNAMIC_ROUTE_CONFIG } from '@/lib/api-utils'
+import { getNoCacheHeaders } from '@/lib/api-utils'
+
+// Disable Next.js caching - debug endpoints should always fetch fresh data
+export const dynamic = DYNAMIC_ROUTE_CONFIG.dynamic
+export const revalidate = DYNAMIC_ROUTE_CONFIG.revalidate
+export const fetchCache = DYNAMIC_ROUTE_CONFIG.fetchCache
 
 /**
  * GET /api/debug/marketplace
@@ -8,7 +15,10 @@ import { supabaseAdmin } from '@/lib/supabase'
 export async function GET() {
   try {
     if (!supabaseAdmin) {
-      return NextResponse.json({ error: 'Database not configured' }, { status: 503 })
+      return NextResponse.json({ error: 'Database not configured' }, { 
+        status: 503,
+        headers: getNoCacheHeaders(),
+      })
     }
 
     // Fetch ALL marketplace listings (not just ACTIVE)
@@ -78,8 +88,13 @@ export async function GET() {
         all: allError,
         active: activeError
       }
+    }, {
+      headers: getNoCacheHeaders(),
     })
   } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 })
+    return NextResponse.json({ error: error.message }, { 
+      status: 500,
+      headers: getNoCacheHeaders(),
+    })
   }
 }

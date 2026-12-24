@@ -1,8 +1,17 @@
-import { NextResponse } from 'next/server'
+import { NextRequest, NextResponse } from 'next/server'
 import { supabaseAdmin } from '@/lib/supabase'
 import { logger } from '@/lib/logger'
 import { createPublicClient, http, decodeEventLog } from 'viem'
 import { arbitrumSepolia } from 'viem/chains'
+import { DYNAMIC_ROUTE_CONFIG } from '@/lib/api-utils'
+import { rateLimit } from '@/lib/rate-limit'
+import { sanitizeError, createErrorResponse, handleValidationError } from '@/lib/api-errors'
+import { validateWalletAddress, validateNumber } from '@/lib/input-validator'
+
+// Disable Next.js caching - transaction logging is a write operation
+export const dynamic = DYNAMIC_ROUTE_CONFIG.dynamic
+export const revalidate = DYNAMIC_ROUTE_CONFIG.revalidate
+export const fetchCache = DYNAMIC_ROUTE_CONFIG.fetchCache
 
 const publicClient = createPublicClient({
   chain: arbitrumSepolia,
@@ -26,8 +35,31 @@ const sharesPurchasedAbi = [
  * POST /api/transactions/log
  * Log a transaction to database after blockchain confirmation
  */
-export async function POST(request: Request) {
+export async function POST(request: NextRequest) {
   try {
+    // Rate limiting
+    const rateLimitResult = await rateLimit(request, { routeType: 'WRITE' });
+    if (!rateLimitResult.success) {
+      return NextResponse.json(
+        {
+          error: 'Too many requests',
+          message: 'Rate limit exceeded. Please try again later.',
+          retryAfter: Math.ceil((rateLimitResult.reset - Date.now()) / 1000),
+        },
+        {
+          status: 429,
+          headers: {
+            'X-RateLimit-Limit': rateLimitResult.limit.toString(),
+            'X-RateLimit-Remaining': rateLimitResult.remaining.toString(),
+            'X-RateLimit-Reset': rateLimitResult.reset.toString(),
+            'Retry-After': Math.ceil(
+              (rateLimitResult.reset - Date.now()) / 1000
+            ).toString(),
+          },
+        }
+      );
+    }
+
     if (!supabaseAdmin) {
       logger.warn('Transaction log attempted but Supabase not configured')
       return NextResponse.json(
@@ -51,16 +83,41 @@ export async function POST(request: Request) {
       gas_price
     } = body
 
-    if (!transaction_hash || !from_address || !transaction_type) {
-      return NextResponse.json(
-        { error: 'Missing required fields' },
-        { status: 400 }
-      )
+    // Validate required fields
+    if (!transaction_hash || typeof transaction_hash !== 'string' || transaction_hash.trim().length === 0) {
+      return handleValidationError('transaction_hash is required and must be a non-empty string', 'transaction_hash')
+    }
+
+    const validatedFrom = validateWalletAddress(from_address, 'from_address');
+    if (validatedFrom instanceof NextResponse) {
+      return validatedFrom;
+    }
+
+    if (!transaction_type || typeof transaction_type !== 'string' || transaction_type.trim().length === 0) {
+      return handleValidationError('transaction_type is required and must be a non-empty string', 'transaction_type')
     }
 
     // Normalize addresses
-    const normalizedFrom = from_address.toLowerCase()
-    const normalizedTo = to_address?.toLowerCase()
+    const normalizedFrom = validatedFrom.toLowerCase()
+    let validatedTo: string | undefined
+    if (to_address) {
+      const toValidation = validateWalletAddress(to_address, 'to_address')
+      if (toValidation instanceof NextResponse) {
+        return toValidation
+      }
+      validatedTo = toValidation.toLowerCase()
+    }
+
+    // Validate optional numeric fields
+    const validatedTokenId = property_token_id !== undefined ? validateNumber(property_token_id, 'property_token_id', 0) : undefined
+    if (validatedTokenId instanceof NextResponse) {
+      return validatedTokenId
+    }
+
+    const validatedShareQuantity = share_quantity !== undefined ? validateNumber(share_quantity, 'share_quantity', 0) : undefined
+    if (validatedShareQuantity instanceof NextResponse) {
+      return validatedShareQuantity
+    }
 
     // Verify transaction on-chain
     try {
@@ -69,24 +126,15 @@ export async function POST(request: Request) {
       })
       
       if (!receipt || receipt.status !== 'success') {
-        return NextResponse.json(
-          { error: 'Transaction not successful on blockchain' },
-          { status: 400 }
-        )
+        return handleValidationError('Transaction not successful on blockchain', 'transaction_hash')
       }
 
       if (receipt.from.toLowerCase() !== normalizedFrom) {
-        return NextResponse.json(
-          { error: 'Transaction from address mismatch' },
-          { status: 400 }
-        )
+        return handleValidationError('Transaction from address mismatch', 'from_address')
       }
 
-      if (normalizedTo && receipt.to?.toLowerCase() !== normalizedTo) {
-        return NextResponse.json(
-          { error: 'Transaction to address mismatch' },
-          { status: 400 }
-        )
+      if (validatedTo && receipt.to?.toLowerCase() !== validatedTo) {
+        return handleValidationError('Transaction to address mismatch', 'to_address')
       }
 
       // Verify SharesPurchased event
@@ -99,9 +147,11 @@ export async function POST(request: Request) {
             topics: log.topics
           })
           if (decoded.eventName === 'SharesPurchased' &&
-              decoded.args.tokenId === BigInt(property_token_id) &&
+              validatedTokenId !== undefined &&
+              decoded.args.tokenId === BigInt(validatedTokenId) &&
               decoded.args.buyer.toLowerCase() === normalizedFrom &&
-              decoded.args.amount === BigInt(share_quantity)) {
+              validatedShareQuantity !== undefined &&
+              decoded.args.amount === BigInt(validatedShareQuantity)) {
             foundEvent = true
             break
           }
@@ -110,16 +160,16 @@ export async function POST(request: Request) {
         }
       }
       if (!foundEvent) {
-        return NextResponse.json(
-          { error: 'SharesPurchased event not found or parameters mismatch' },
-          { status: 400 }
-        )
+        return handleValidationError('SharesPurchased event not found or parameters mismatch', 'transaction_hash')
       }
-    } catch (error) {
-      logger.error('Failed to verify transaction on-chain', { error, transaction_hash })
-      return NextResponse.json(
-        { error: 'Failed to verify transaction on blockchain' },
-        { status: 500 }
+    } catch (error: unknown) {
+      logger.error('Failed to verify transaction on-chain', error, { transaction_hash })
+      const sanitizedError = sanitizeError(error)
+      return createErrorResponse(
+        'Failed to verify transaction on blockchain',
+        500,
+        sanitizedError,
+        'BLOCKCHAIN_ERROR'
       )
     }
 
@@ -146,9 +196,9 @@ export async function POST(request: Request) {
         tx_hash: transaction_hash,
         type: 'PURCHASE', // Must match enum: MINT, TRANSFER, PURCHASE, RENT_DEPOSIT, CLAIM
         from_wallet: normalizedFrom,
-        to_wallet: normalizedTo || normalizedFrom,
-        token_id: property_token_id ? parseInt(property_token_id) : 0,
-        amount: share_quantity ? parseInt(share_quantity.toString()) : 0, // Number of shares
+        to_wallet: validatedTo || normalizedFrom,
+        token_id: validatedTokenId || 0,
+        amount: validatedShareQuantity || 0, // Number of shares
         price: amount ? parseFloat(amount) / 1e6 : 0, // Price in USDC (convert from wei)
         timestamp: new Date().toISOString(),
         block_number: block_number ? Number(block_number) : 0,
@@ -169,11 +219,11 @@ export async function POST(request: Request) {
     })
 
     // Update user portfolio if property purchase
-    if ((transaction_type === 'SHARE_PURCHASE' || transaction_type === 'PURCHASE') && property_token_id && share_quantity) {
+    if ((transaction_type === 'SHARE_PURCHASE' || transaction_type === 'PURCHASE') && validatedTokenId && validatedShareQuantity) {
       await updateUserPortfolio(
         normalizedFrom,
-        property_token_id,
-        share_quantity
+        validatedTokenId.toString(),
+        validatedShareQuantity
       )
     }
 
@@ -182,11 +232,14 @@ export async function POST(request: Request) {
       transaction: data 
     })
 
-  } catch (error: any) {
-    logger.error('Error in transaction log API', { error })
-    return NextResponse.json(
-      { error: error.message || 'Failed to log transaction' },
-      { status: 500 }
+  } catch (error: unknown) {
+    logger.error('Error in transaction log API', error)
+    const sanitizedError = sanitizeError(error)
+    return createErrorResponse(
+      'Failed to log transaction',
+      500,
+      sanitizedError,
+      'INTERNAL_ERROR'
     )
   }
 }

@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase";
 import { logger } from "@/lib/logger";
+import { rateLimit } from "@/lib/rate-limit";
+import { sanitizeError, createErrorResponse } from "@/lib/api-errors";
+import { withRole, UserRole } from "@/lib/auth-middleware";
+import { validatePagination } from "@/lib/input-validator";
 
 // Disable Next.js caching for this route - always fetch fresh data
 export const dynamic = "force-dynamic";
@@ -8,36 +12,107 @@ export const revalidate = 0;
 export const fetchCache = "force-no-store";
 
 export async function GET(request: NextRequest) {
-  try {
-    if (!supabaseAdmin) {
-      logger.error("Supabase admin client not configured", {
-        hasUrl: !!process.env.NEXT_PUBLIC_SUPABASE_URL,
-        hasServiceKey: !!process.env.SUPABASE_SERVICE_ROLE_KEY,
-        hasAnonKey: !!process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
+  return withRole(request, 'ADMIN', async (walletAddress, role) => {
+    try {
+      // Rate limiting - use wallet address for authenticated users (higher limits)
+      const rateLimitResult = await rateLimit(request, { 
+        routeType: 'ADMIN',
+        walletAddress: walletAddress // Pass wallet address for higher limits
       });
-      return NextResponse.json(
-        {
-          error:
-            "Database not configured. Check SUPABASE_SERVICE_ROLE_KEY environment variable.",
-        },
-        { status: 500 }
-      );
+      if (!rateLimitResult.success) {
+        return NextResponse.json(
+          {
+            error: 'Too many requests',
+            message: 'Rate limit exceeded. Please try again later.',
+            retryAfter: Math.ceil((rateLimitResult.reset - Date.now()) / 1000),
+          },
+          {
+            status: 429,
+            headers: {
+              'X-RateLimit-Limit': rateLimitResult.limit.toString(),
+              'X-RateLimit-Remaining': rateLimitResult.remaining.toString(),
+              'X-RateLimit-Reset': rateLimitResult.reset.toString(),
+              'Retry-After': Math.ceil(
+                (rateLimitResult.reset - Date.now()) / 1000
+              ).toString(),
+            },
+          }
+        );
+      }
+
+      if (!supabaseAdmin) {
+        logger.error("Supabase admin client not configured", {
+          hasUrl: !!process.env.NEXT_PUBLIC_SUPABASE_URL,
+          hasServiceKey: !!process.env.SUPABASE_SERVICE_ROLE_KEY,
+          hasAnonKey: !!process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
+        });
+        return createErrorResponse(
+          "Database not configured. Check SUPABASE_SERVICE_ROLE_KEY environment variable.",
+          500,
+          undefined,
+          "CONFIG_ERROR"
+        );
+      }
+
+      // Parse pagination parameters
+      const { searchParams } = new URL(request.url)
+      let limit: number
+      let offset: number
+      try {
+        const pagination = validatePagination(
+          searchParams.get('limit'),
+          searchParams.get('offset'),
+          50,
+          200
+        )
+        limit = pagination.limit
+        offset = pagination.offset
+      } catch (error) {
+        return createErrorResponse(
+          'Invalid pagination parameters',
+          400,
+          sanitizeError(error),
+          'VALIDATION_ERROR'
+        )
+      }
+
+      // Parse optional status filter
+      const statusFilter = searchParams.get('status')
+      const validStatuses = ['PENDING', 'APPROVED', 'REJECTED']
+      const status = statusFilter && validStatuses.includes(statusFilter.toUpperCase())
+        ? statusFilter.toUpperCase()
+        : undefined
+
+    // Fetch KYC documents with pagination
+    // Select only needed fields from kyc_documents for better performance
+    // Note: document_cid doesn't exist - use document_hash instead
+    let query = (supabaseAdmin as any)
+      .from("kyc_documents")
+      .select(
+        "id, user_wallet, wallet_address, full_name, status, document_hash, submitted_at, reviewed_at, reviewed_by, rejection_reason, sbt_token_id, sbt_mint_tx_hash",
+        { count: 'exact' }
+      )
+      .order("submitted_at", { ascending: false })
+      .range(offset, offset + limit - 1)
+
+    // Apply status filter if provided
+    if (status) {
+      query = query.eq('status', status)
     }
 
-    // Fetch all KYC documents
-    const { data: kycDocs, error: kycError } = await (supabaseAdmin as any)
-      .from("kyc_documents")
-      .select("*")
-      .order("submitted_at", { ascending: false });
+    const { data: kycDocs, error: kycError, count } = await query
 
     if (kycError) {
       logger.error("Error fetching KYC documents", kycError, {
         errorCode: kycError.code,
         errorMessage: kycError.message,
       });
-      return NextResponse.json(
-        { error: "Failed to fetch KYC documents", details: kycError.message },
-        { status: 500 }
+      const sanitizedError = sanitizeError(kycError);
+      return createErrorResponse(
+        "Failed to fetch KYC documents",
+        500,
+        sanitizedError,
+        "DATABASE_ERROR"
       );
     }
 
@@ -140,6 +215,11 @@ export async function GET(request: NextRequest) {
       {
         success: true,
         documents: normalizedData || [],
+        total: count || 0,
+        limit,
+        offset,
+        hasMore: (count || 0) > offset + limit,
+        ...(status && { status }),
       },
       {
         headers: {
@@ -153,11 +233,15 @@ export async function GET(request: NextRequest) {
         },
       }
     );
-  } catch (error: any) {
-    logger.error("KYC list error", error);
-    return NextResponse.json(
-      { error: error.message || "Internal server error" },
-      { status: 500 }
-    );
-  }
+    } catch (error: unknown) {
+      logger.error("KYC list error", error);
+      const sanitizedError = sanitizeError(error);
+      return createErrorResponse(
+        "Internal server error",
+        500,
+        sanitizedError,
+        "INTERNAL_ERROR"
+      );
+    }
+  });
 }

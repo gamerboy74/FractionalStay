@@ -13,6 +13,7 @@ import { CONTRACTS, USER_REGISTRY_ABI } from '@/lib/contracts'
 import { UserIcon, BuildingOfficeIcon, HomeIcon } from '@heroicons/react/24/outline'
 import { logger } from '@/lib/logger'
 import { useUserRole } from '@/hooks/useUserRole'
+import { getAuthHeaders } from '@/lib/client-auth'
 
 type Role = 'CLIENT' | 'SELLER' | null
 
@@ -33,12 +34,14 @@ export default function RegisterPage() {
   })
 
   // Check if user is already registered and redirect
+  // BUT: Don't redirect if we just successfully registered (isSuccess is true)
+  // This prevents the flash of register page after successful registration
   useEffect(() => {
-    if (isConnected && !isCheckingRole && isRegistered) {
+    if (isConnected && !isCheckingRole && isRegistered && !isSuccess) {
       logger.info('User already registered, redirecting to dashboard', { address })
       router.push('/dashboard')
     }
-  }, [isConnected, isCheckingRole, isRegistered, address, router])
+  }, [isConnected, isCheckingRole, isRegistered, address, router, isSuccess])
 
   // Save to database after success
   useEffect(() => {
@@ -54,9 +57,30 @@ export default function RegisterPage() {
     try {
       logger.info('Saving user to database', { address, role: selectedRole })
       
+      // Get authentication headers
+      const authHeaders = getAuthHeaders(address)
+      
+      // Prepare headers with auth
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      }
+      
+      // Add auth headers if available
+      if (authHeaders['x-wallet-address']) headers['x-wallet-address'] = authHeaders['x-wallet-address']
+      if (authHeaders['x-signature']) headers['x-signature'] = authHeaders['x-signature']
+      if (authHeaders['x-message']) headers['x-message'] = authHeaders['x-message']
+      if (authHeaders['x-message-encoded']) headers['x-message-encoded'] = authHeaders['x-message-encoded']
+      
+      logger.debug('Registration - Auth headers check', {
+        address,
+        hasWalletAddress: !!authHeaders['x-wallet-address'],
+        hasSignature: !!authHeaders['x-signature'],
+        hasMessage: !!authHeaders['x-message'],
+      })
+      
       const response = await fetch('/api/users/register', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           walletAddress: address,
           role: selectedRole,
@@ -72,25 +96,29 @@ export default function RegisterPage() {
         logger.info('User saved to database', { wallet: address })
         setIsSuccess(true)
         setRegistrationError(null)
-        // Redirect to KYC after successful save
-        setTimeout(() => {
-          router.push('/kyc')
-        }, 2000)
+        // Redirect to dashboard - user can complete KYC from there
+        router.push('/dashboard')
       } else {
-        logger.warn('Failed to save user to database', { error: data.error })
-        setRegistrationError(data.error || 'Failed to save to database')
-        // Still redirect even if database save fails
-        setTimeout(() => {
-          router.push('/kyc')
-        }, 2000)
+        // Handle duplicate registration gracefully (409 status)
+        if (response.status === 409 || data.code === 'DUPLICATE' || data.error?.includes('already registered')) {
+          logger.info('User already registered in database', { wallet: address })
+          // Treat as success - user is already registered
+          setIsSuccess(true)
+          setRegistrationError(null)
+          // Redirect to dashboard - user can complete KYC from there
+          router.push('/dashboard')
+        } else {
+          logger.warn('Failed to save user to database', { error: data.error, status: response.status })
+          setRegistrationError(data.error || 'Failed to save to database')
+          // Still redirect to dashboard even if database save fails
+          router.push('/dashboard')
+        }
       }
     } catch (error: any) {
       logger.error('Error saving to database', error)
       setRegistrationError(error.message || 'Network error')
-      // Still redirect even on error
-      setTimeout(() => {
-        router.push('/kyc')
-      }, 2000)
+      // Still redirect to dashboard even on error
+      router.push('/dashboard')
     } finally {
       setIsSavingToDb(false)
     }

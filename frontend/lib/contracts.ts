@@ -222,6 +222,13 @@ export const PROPERTY_SHARE_1155_ABI = [
     ],
     outputs: [],
   },
+  {
+    name: "owner",
+    type: "function",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "address" }],
+  },
 ] as const;
 
 export const REVENUE_SPLITTER_ABI = [
@@ -485,15 +492,53 @@ export const MARKETPLACE_ABI = [
     outputs: [{ name: "", type: "uint256" }],
   },
   {
+    name: "owner",
+    type: "function",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "address" }],
+  },
+  {
+    name: "marketplaceFeeBps",
+    type: "function",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "uint256" }],
+  },
+  {
+    name: "feeRecipient",
+    type: "function",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "address" }],
+  },
+  {
     name: "ListingCreated",
     type: "event",
     inputs: [
       { name: "listingId", type: "uint256", indexed: true },
       { name: "seller", type: "address", indexed: true },
-      { name: "tokenId", type: "uint256", indexed: true },
+      { name: "tokenId", type: "uint256", indexed: false },
       { name: "amount", type: "uint256", indexed: false },
       { name: "pricePerShare", type: "uint256", indexed: false },
     ],
+  },
+  {
+    name: "PurchaseExecuted",
+    type: "event",
+    inputs: [
+      { name: "listingId", type: "uint256", indexed: true },
+      { name: "buyer", type: "address", indexed: true },
+      { name: "seller", type: "address", indexed: true },
+      { name: "tokenId", type: "uint256", indexed: false },
+      { name: "amount", type: "uint256", indexed: false },
+      { name: "totalPrice", type: "uint256", indexed: false },
+    ],
+  },
+  {
+    name: "ListingCancelled",
+    type: "event",
+    inputs: [{ name: "listingId", type: "uint256", indexed: true }],
   },
 ] as const;
 

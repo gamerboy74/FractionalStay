@@ -3,6 +3,8 @@
  * Used to upload ward boy bills and receipts to IPFS
  */
 
+import { logger } from "./logger";
+
 const PINATA_JWT = process.env.NEXT_PUBLIC_PINATA_JWT
 const PINATA_GATEWAY = process.env.NEXT_PUBLIC_PINATA_GATEWAY || 'gateway.pinata.cloud'
 
@@ -62,7 +64,7 @@ export async function uploadFileToPinata(file: File): Promise<PinataUploadRespon
     const data: PinataUploadResponse = await response.json()
     return data
   } catch (error) {
-    console.error('Pinata upload error:', error)
+    logger.error('Pinata upload error', error)
     throw error
   }
 }
@@ -139,7 +141,7 @@ export async function uploadJSONToPinata(
     const data: PinataUploadResponse = await response.json()
     return data
   } catch (error) {
-    console.error('Pinata JSON upload error:', error)
+    logger.error('Pinata JSON upload error', error)
     throw error
   }
 }

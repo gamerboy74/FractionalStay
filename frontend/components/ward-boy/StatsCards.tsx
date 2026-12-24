@@ -3,6 +3,7 @@
 import React, { useState, useEffect } from 'react'
 import { supabase } from '@/lib/supabase'
 import { DollarSign, Clock, CheckCircle, FileText } from 'lucide-react'
+import { logger } from '@/lib/logger'
 
 interface StatsCardsProps {
   address: string
@@ -36,7 +37,7 @@ export function StatsCards({ address, assignedProperties }: StatsCardsProps) {
           .eq('ward_boy_address', lowerAddress)
 
         if (error) {
-          console.error('Error fetching stats:', error)
+          logger.error('Error fetching stats', error)
           setIsLoading(false)
           return
         }
@@ -66,7 +67,7 @@ export function StatsCards({ address, assignedProperties }: StatsCardsProps) {
 
         setStats(statsData)
       } catch (error) {
-        console.error('Error calculating stats:', error)
+        logger.error('Error calculating stats', error)
       } finally {
         setIsLoading(false)
       }

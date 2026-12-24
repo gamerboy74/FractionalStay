@@ -1,11 +1,17 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useMemo, useCallback } from 'react'
+import { useAccount } from 'wagmi'
 import { useAuth } from '@/contexts/AuthContext'
 import Link from 'next/link'
-import { getImageUrl } from '@/lib/image-utils'
+import { getPropertyTitleImage } from '@/lib/property-images'
 import { AlertCircle, CheckCircle } from 'lucide-react'
 import { WardBoyStatus } from './WardBoyStatus'
+import { useAdminProperties } from '@/hooks/api/useAdminProperties'
+import { useQueryClient } from '@tanstack/react-query'
+import { queryKeys } from '@/lib/queryClient'
+import { logger } from '@/lib/logger'
+import { useUpdatePropertyStatus } from '@/hooks/api/useUpdatePropertyStatus'
 
 interface Property {
   id: string
@@ -32,38 +38,20 @@ interface Property {
 
 export function PropertiesManagementContent() {
   const { role } = useAuth()
-  const [properties, setProperties] = useState<Property[]>([])
-  const [filteredProperties, setFilteredProperties] = useState<Property[]>([])
-  const [isLoading, setIsLoading] = useState(true)
+  const { address } = useAccount()
+  const queryClient = useQueryClient()
   const [filterStatus, setFilterStatus] = useState('ALL')
   const [searchQuery, setSearchQuery] = useState('')
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
 
-  // Fetch properties
-  useEffect(() => {
-    if (role !== 'ADMIN') return
+  // Use React Query hook for properties
+  const { data, isLoading, refetch } = useAdminProperties()
 
-    const fetchProperties = async () => {
-      try {
-        const response = await fetch('/api/admin/properties/list')
-        if (response.ok) {
-          const data = await response.json()
-          setProperties(data.properties || [])
-          setFilteredProperties(data.properties || [])
-        }
-      } catch (error) {
-        console.error('Error fetching properties:', error)
-      } finally {
-        setIsLoading(false)
-      }
-    }
+  const properties = useMemo(() => data?.properties || [], [data?.properties])
 
-    fetchProperties()
-  }, [role])
-
-  // Apply filters
-  useEffect(() => {
+  // Apply filters with useMemo
+  const filteredProperties = useMemo(() => {
     let filtered = [...properties]
 
     if (filterStatus === 'ACTIVE') {
@@ -82,32 +70,30 @@ export function PropertiesManagementContent() {
       )
     }
 
-    setFilteredProperties(filtered)
+    return filtered
   }, [filterStatus, searchQuery, properties])
 
-  const togglePropertyStatus = async (id: string, currentStatus: string) => {
-    try {
-      const newStatus = currentStatus === 'ACTIVE' ? 'DELISTED' : 'ACTIVE'
-      
-      const response = await fetch(`/api/admin/properties/${id}/status`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: newStatus })
-      })
+  // Use shared mutation hook for property status updates
+  const updatePropertyStatusMutation = useUpdatePropertyStatus()
 
-      if (response.ok) {
-        setProperties(prev => prev.map(p => 
-          p.id === id ? { ...p, status: newStatus as any } : p
-        ))
-        setSuccess(`Property ${newStatus === 'ACTIVE' ? 'activated' : 'delisted'} successfully`)
-        setTimeout(() => setSuccess(''), 3000)
+  const togglePropertyStatus = useCallback((id: string, currentStatus: string) => {
+    const newStatus = currentStatus === 'ACTIVE' ? 'DELISTED' : 'ACTIVE'
+    
+    updatePropertyStatusMutation.mutate(
+      { propertyId: id, status: newStatus },
+      {
+        onSuccess: () => {
+          setSuccess(`Property ${newStatus === 'ACTIVE' ? 'activated' : 'delisted'} successfully`)
+          setTimeout(() => setSuccess(''), 3000)
+          // Query invalidation is handled by useUpdatePropertyStatus hook
+        },
+        onError: (error: Error) => {
+          setError(error.message || 'Failed to update property status')
+          setTimeout(() => setError(''), 5000)
+        },
       }
-    } catch (error) {
-      console.error('Error toggling property status:', error)
-      setError('Failed to update property status')
-      setTimeout(() => setError(''), 3000)
-    }
-  }
+    )
+  }, [updatePropertyStatusMutation, refetch])
 
   return (
     <div className="space-y-6">
@@ -227,25 +213,30 @@ export function PropertiesManagementContent() {
         <>
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
             {filteredProperties.map((property) => (
-              <div key={property.id} className="group bg-white rounded-2xl shadow-card hover:shadow-card-hover border border-gray-100 overflow-hidden transition-all duration-300 hover:-translate-y-1">
+              <div key={property.id || `property-${property.token_id}`} className="group bg-white rounded-2xl shadow-card hover:shadow-card-hover border border-gray-100 overflow-hidden transition-all duration-300 hover:-translate-y-1">
                 {/* Image */}
                 <div className="relative h-56 bg-gradient-to-br from-gray-100 to-gray-200">
-                  {property.images && property.images.length > 0 && getImageUrl(property.images[0]) ? (
-                    <img 
-                      src={getImageUrl(property.images[0])} 
-                      alt={property.name}
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                      onError={(e) => {
-                        e.currentTarget.style.display = 'none'
-                      }}
-                    />
-                  ) : (
-                    <div className="w-full h-full flex items-center justify-center">
-                      <svg className="w-16 h-16 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
-                      </svg>
-                    </div>
-                  )}
+                  {(() => {
+                    const titleImage = getPropertyTitleImage(property as any);
+                    return titleImage ? (
+                      <img 
+                        src={titleImage} 
+                        alt={property.name}
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                        loading="lazy"
+                        decoding="async"
+                        onError={(e) => {
+                          e.currentTarget.style.display = 'none'
+                        }}
+                      />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center">
+                        <svg className="w-16 h-16 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                        </svg>
+                      </div>
+                    );
+                  })()}
                   <div className="absolute top-4 right-4">
                     <span className={`px-3 py-1.5 text-xs font-bold rounded-lg shadow-lg backdrop-blur-sm ${
                       property.status === 'ACTIVE' 

@@ -4,6 +4,7 @@ import React, { useState, useEffect } from 'react'
 import { supabase } from '@/lib/supabase'
 import { ExternalLink, FileText, CheckCircle, Clock, XCircle } from 'lucide-react'
 import { formatUnits } from 'viem'
+import { logger } from '@/lib/logger'
 
 interface Deposit {
   id: string
@@ -50,13 +51,13 @@ export function DepositHistory({ address }: DepositHistoryProps) {
           .order('created_at', { ascending: false })
 
         if (error) {
-          console.error('Error fetching deposits:', error)
+          logger.error('Error fetching deposits', error)
           setDeposits([])
         } else {
           setDeposits(data || [])
         }
       } catch (error) {
-        console.error('Error fetching deposits:', error)
+        logger.error('Error fetching deposits', error)
         setDeposits([])
       } finally {
         setIsLoading(false)

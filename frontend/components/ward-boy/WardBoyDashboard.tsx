@@ -5,6 +5,7 @@ import { supabase } from '@/lib/supabase'
 import { Plus, FileText } from 'lucide-react'
 import { StatsCards } from './StatsCards'
 import { RecentActivity } from './RecentActivity'
+import { logger } from '@/lib/logger'
 
 interface WardBoyDashboardProps {
   assignedProperties: number[]
@@ -32,13 +33,13 @@ export function WardBoyDashboard({ assignedProperties, address, onNavigateToDepo
           .in('token_id', assignedProperties)
 
         if (error) {
-          console.error('Error fetching properties:', error)
+          logger.error('Error fetching properties', error)
           setPropertyDetails([])
         } else {
           setPropertyDetails(data || [])
         }
       } catch (error) {
-        console.error('Error fetching properties:', error)
+        logger.error('Error fetching properties', error)
         setPropertyDetails([])
       } finally {
         setIsLoadingProperties(false)

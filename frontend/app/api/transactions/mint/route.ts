@@ -5,6 +5,15 @@ import { arbitrumSepolia } from 'viem/chains'
 import { CONTRACTS, PROPERTY_SHARE_1155_ABI } from '@/lib/contracts'
 import { logger } from '@/lib/logger'
 import { supabaseAdmin } from '@/lib/supabase'
+import { DYNAMIC_ROUTE_CONFIG } from '@/lib/api-utils'
+import { rateLimit } from '@/lib/rate-limit'
+import { sanitizeError, createErrorResponse, handleValidationError, handleNotFoundError } from '@/lib/api-errors'
+import { validateWalletAddress, validateNumber } from '@/lib/input-validator'
+
+// Disable Next.js caching - minting is a write operation
+export const dynamic = DYNAMIC_ROUTE_CONFIG.dynamic
+export const revalidate = DYNAMIC_ROUTE_CONFIG.revalidate
+export const fetchCache = DYNAMIC_ROUTE_CONFIG.fetchCache
 
 /**
  * POST /api/transactions/mint
@@ -13,17 +22,49 @@ import { supabaseAdmin } from '@/lib/supabase'
  */
 export async function POST(request: NextRequest) {
   try {
+    // Rate limiting
+    const rateLimitResult = await rateLimit(request, { routeType: 'WRITE' });
+    if (!rateLimitResult.success) {
+      return NextResponse.json(
+        {
+          error: 'Too many requests',
+          message: 'Rate limit exceeded. Please try again later.',
+          retryAfter: Math.ceil((rateLimitResult.reset - Date.now()) / 1000),
+        },
+        {
+          status: 429,
+          headers: {
+            'X-RateLimit-Limit': rateLimitResult.limit.toString(),
+            'X-RateLimit-Remaining': rateLimitResult.remaining.toString(),
+            'X-RateLimit-Reset': rateLimitResult.reset.toString(),
+            'Retry-After': Math.ceil(
+              (rateLimitResult.reset - Date.now()) / 1000
+            ).toString(),
+          },
+        }
+      );
+    }
+
     const body = await request.json()
     const { to, tokenId, amount } = body
 
-    if (!to || !tokenId || !amount) {
-      return NextResponse.json(
-        { error: 'Missing required fields: to, tokenId, amount' },
-        { status: 400 }
-      )
+    // Validate inputs
+    const validatedTo = validateWalletAddress(to, 'to');
+    if (validatedTo instanceof NextResponse) {
+      return validatedTo;
     }
 
-    logger.info('Minting shares via relayer', { to, tokenId, amount })
+    const validatedTokenId = validateNumber(tokenId, 'tokenId', 0);
+    if (validatedTokenId instanceof NextResponse) {
+      return validatedTokenId;
+    }
+
+    const validatedAmount = validateNumber(amount, 'amount', 1);
+    if (validatedAmount instanceof NextResponse) {
+      return validatedAmount;
+    }
+
+    logger.info('Minting shares via relayer', { to: validatedTo, tokenId: validatedTokenId, amount: validatedAmount })
 
     // Get relayer private key from env
     const relayerPrivateKey = process.env.RELAYER_PRIVATE_KEY
@@ -49,23 +90,17 @@ export async function POST(request: NextRequest) {
     const { data: property, error: dbError } = await (supabaseAdmin as any)
       .from('properties')
       .select('*')
-      .eq('token_id', tokenId)
+      .eq('token_id', validatedTokenId)
       .single()
 
     if (dbError || !property) {
-      logger.error('Property not found in database', { tokenId, error: dbError })
-      return NextResponse.json(
-        { error: 'Property not found' },
-        { status: 404 }
-      )
+      logger.error('Property not found in database', dbError, { tokenId: validatedTokenId })
+      return handleNotFoundError('Property')
     }
 
     // Check if property is ACTIVE
     if (property.status !== 'ACTIVE') {
-      return NextResponse.json(
-        { error: 'Property is not active for purchase' },
-        { status: 400 }
-      )
+      return handleValidationError('Property is not active for purchase', 'status')
     }
 
     // Call mintShares on contract
@@ -74,20 +109,20 @@ export async function POST(request: NextRequest) {
       address: CONTRACTS.PropertyShare1155,
       abi: PROPERTY_SHARE_1155_ABI,
       functionName: 'mintShares',
-      args: [to as `0x${string}`, BigInt(tokenId), BigInt(amount)],
+      args: [validatedTo as `0x${string}`, BigInt(validatedTokenId), BigInt(validatedAmount)],
     })
 
-    logger.info('Mint transaction sent', { hash, to, tokenId, amount })
+    logger.info('Mint transaction sent', { hash, to: validatedTo, tokenId: validatedTokenId, amount: validatedAmount })
 
     // Update minted_shares in database
-    const newMintedShares = (property.minted_shares || 0) + amount
+    const newMintedShares = (property.minted_shares || 0) + validatedAmount
     const { error: updateError } = await (supabaseAdmin as any)
       .from('properties')
       .update({ 
         minted_shares: newMintedShares,
         updated_at: new Date().toISOString()
       })
-      .eq('token_id', tokenId)
+      .eq('token_id', validatedTokenId)
 
     if (updateError) {
       logger.error('Failed to update minted_shares', { error: updateError })
@@ -101,9 +136,9 @@ export async function POST(request: NextRequest) {
           tx_hash: hash,
           type: 'MINT',
           from_wallet: account.address.toLowerCase(),
-          to_wallet: to.toLowerCase(),
-          token_id: tokenId,
-          amount: amount,
+          to_wallet: validatedTo.toLowerCase(),
+          token_id: validatedTokenId,
+          amount: validatedAmount,
           price: property.price_per_share,
           timestamp: new Date().toISOString(),
           block_number: 0, // Will be updated by indexer
@@ -116,16 +151,19 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({
       success: true,
       txHash: hash,
-      to,
-      tokenId,
-      amount,
+      to: validatedTo,
+      tokenId: validatedTokenId,
+      amount: validatedAmount,
       message: 'Shares minted successfully',
     })
-  } catch (error: any) {
+  } catch (error: unknown) {
     logger.error('Error minting shares', error)
-    return NextResponse.json(
-      { error: error.message || 'Failed to mint shares' },
-      { status: 500 }
+    const sanitizedError = sanitizeError(error)
+    return createErrorResponse(
+      'Failed to mint shares',
+      500,
+      sanitizedError,
+      'BLOCKCHAIN_ERROR'
     )
   }
 }

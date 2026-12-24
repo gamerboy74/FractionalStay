@@ -1,16 +1,13 @@
 import { createClient as createSupabaseClient } from '@supabase/supabase-js'
 import type { Database } from '@/types/supabase'
+import { config, isSupabaseConfigured } from './env-validator'
 
 // Supabase client for client-side operations
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || ''
-const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
+// Use validated environment variables from env-validator
+const supabaseUrl = config.supabase.url
+const supabaseAnonKey = config.supabase.anonKey
 
-// Only validate in production or when actually using
-const isConfigured = supabaseUrl && supabaseAnonKey && 
-  supabaseUrl !== 'your_project_url_here' && 
-  supabaseAnonKey !== 'your_anon_key_here'
-
-export const supabase = isConfigured 
+export const supabase = isSupabaseConfigured()
   ? createSupabaseClient<Database>(supabaseUrl, supabaseAnonKey, {
       auth: {
         persistSession: true,
@@ -20,10 +17,10 @@ export const supabase = isConfigured
   : null
 
 // Supabase client for server-side operations (with service role key)
-export const supabaseAdmin = isConfigured
+export const supabaseAdmin = isSupabaseConfigured()
   ? createSupabaseClient<Database>(
       supabaseUrl,
-      process.env.SUPABASE_SERVICE_ROLE_KEY || supabaseAnonKey,
+      config.supabase.serviceRoleKey,
       {
         auth: {
           persistSession: false,
