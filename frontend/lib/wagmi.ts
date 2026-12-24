@@ -31,17 +31,15 @@ const connectors = connectorsForWallets(
 );
 
 // Multiple RPC endpoints with fallback for better reliability
-const alchemyRpc =
-  process.env.NEXT_PUBLIC_ARBITRUM_RPC_URL ||
-  "https://arb-sepolia.g.alchemy.com/v2/_dehAHJ6i1FIe7mapiiDs";
 const publicRpc = "https://sepolia-rollup.arbitrum.io/rpc";
+const primaryRpc = process.env.NEXT_PUBLIC_ARBITRUM_RPC_URL || publicRpc;
 
 export const config = createConfig({
   chains: [arbitrumSepolia],
   connectors,
   transports: {
     [arbitrumSepolia.id]: fallback([
-      http(alchemyRpc, {
+      http(primaryRpc, {
         timeout: 30_000,
         retryCount: 3,
         retryDelay: 150,
